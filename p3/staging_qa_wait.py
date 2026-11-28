@@ -85,8 +85,75 @@ def receipt_ready(r, target, commit, plan_sha):
     return True
 
 
+def terminal_hold(raw, ref, commit, tree, plan_sha, receipt_sha):
+    # A diagnostic is negative-only: never a substitute for signed plan,
+    # authenticated live summary, feature PASS, or independent approval.
+    if not (type(raw) is bytes and 0 < len(raw) <= 8192):
+        return None
+    if ref != 'refs/heads/judun-feature-hold/' + tree + '-' + hashlib.sha256(raw).hexdigest():
+        return None
+    def pairs(rows):
+        d = dict(rows)
+        need(len(d) == len(rows), 'QA_HOLD_DUPLICATE_JSON')
+        return d
+    try:
+        d = json.loads(raw, object_pairs_hook=pairs)
+    except (ValueError, UnicodeError):
+        return None
+    if type(d) is not dict or set(d) != {'schema','status','code','release_approval','candidate_commit','tree','plan_sha256','native_receipt_sha256','trace_counts'}:
+        return None
+    if not (d['schema']=='judun.feature-terminal-hold.v1' and d['status']=='HOLD' and
+            d['release_approval'] is False and d['candidate_commit']==commit and d['tree']==tree and
+            d['plan_sha256']==plan_sha and d['native_receipt_sha256']==receipt_sha and
+            hash_ok(plan_sha) and hash_ok(receipt_sha)):
+        return None
+    t=d['trace_counts']
+    if type(t) is not dict or set(t)!={'configured_target','core_target','core_no_fallback','paid_present','paid_target','paid_no_fallback'}:
+        return None
+    if any(type(t[k]) is not bool for k in ('configured_target','core_target','core_no_fallback')):
+        return None
+    if not all(type(t[k]) is int and 0<=t[k]<=5 for k in ('paid_present','paid_target','paid_no_fallback')):
+        return None
+    if max(t['paid_target'],t['paid_no_fallback'])>t['paid_present']:
+        return None
+    code = ('MODEL_TARGET_NOT_PROVEN' if not all(t[k] for k in ('configured_target','core_target','core_no_fallback')) else
+            'PAID_THEME_TARGET_NOT_PROVEN' if any(t[k]!=5 for k in ('paid_present','paid_target','paid_no_fallback')) else None)
+    return code if code and d['code']==code else None
+
+
+def read_terminal_hold(commit, target, plan_sha, live, *, list_refs, fetch):
+    if plan_sha is None or live.get('native_qa_status')!='PASS' or not hash_ok(live.get('native_qa_receipt_sha256')):
+        return None
+    if live.get('native_qa_file_count')!=target['expected_managed_file_count']:
+        return None
+    if live.get('feature_qa_status')==READY:
+        return None
+    tree=target['expected_source_tree_sha256']
+    prefix='refs/heads/judun-feature-hold/'+tree+'-'
+    refs=list_refs(prefix)
+    need(type(refs) is str and len(refs)<=32768,'QA_HOLD_REF_LIMIT')
+    rows=refs.splitlines()
+    need(len(rows)<=16,'QA_HOLD_REF_LIMIT')
+    for line in rows:
+        v=line.split()
+        if len(v)!=2 or not re.fullmatch('[a-f0-9]{40}',v[0]) or not re.fullmatch(re.escape(prefix)+'[a-f0-9]{64}',v[1]):
+            continue
+        raw=fetch(v[0]+'/diagnostic.json',8192)
+        code=terminal_hold(raw,v[1],commit,tree,plan_sha,live['native_qa_receipt_sha256'])
+        if code:return code
+    return None
+
+
+def git_hold_refs(prefix):
+    import subprocess
+    r=subprocess.run(['git','ls-remote','--refs','https://github.com/momopuke/judun-deploy.git',prefix+'*'],
+                     capture_output=True,text=True,timeout=20,check=True,
+                     env={**os.environ,'GIT_TERMINAL_PROMPT':'0'})
+    return r.stdout
+
+
 def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, clock=time.monotonic, sleep=time.sleep,
-         max_seconds=MAX_SECONDS, interval=POLL_SECONDS):
+         max_seconds=MAX_SECONDS, interval=POLL_SECONDS, read_hold=None):
     need(type(max_seconds) is int and 0 < max_seconds <= MAX_SECONDS and
          type(interval) is int and 1 <= interval <= POLL_SECONDS, 'QA_WAIT_BOUNDS')
     need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
@@ -103,7 +170,13 @@ def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, cloc
             raise TimeoutError('QA_WAIT_RECEIPT_TIMEOUT_HOLD')
         try:
             need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
-            ready = build_ready(read_build(), target, plan_sha)
+            live = read_build()
+            ready = build_ready(live, target, plan_sha)
+            if not ready and read_hold is not None:
+                code = read_hold(live)
+                if code:
+                    need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
+                    raise ValueError('QA_WAIT_TERMINAL_HOLD_' + code)
         except (HTTPError, URLError, TimeoutError) as e:
             # Retry only read-only transport failures, not identity/auth failures.
             if isinstance(e, HTTPError) and e.code not in (429, 502, 503, 504):
@@ -154,7 +227,8 @@ def main(commit, *, check_only=False):
     result, reason = wait(commit, target, plan_sha, json.loads(initial_path.read_bytes()),
         pointer=lambda: agent.request_commit(agent.fetch),
         read_build=lambda: oidc.fetch_health('/health/build', oidc.github_id_token()),
-        attest=attest)
+        attest=attest,
+        read_hold=lambda live: read_terminal_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch))
     ready_path.write_text(json.dumps(result, sort_keys=True) + '\n', encoding='utf-8')
     print('QA_WAIT_RECEIPT_READY_NOT_RELEASE_APPROVAL', reason, flush=True)
 

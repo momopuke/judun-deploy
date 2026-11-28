@@ -99,4 +99,52 @@ class IsolatedEntryTests(unittest.TestCase):
     def test_real_isolated_entry_invalid_flag(self):
         p,artifact=self.invoke(['--anything'],receipt(),B)
         self.assertNotEqual(p.returncode,0);self.assertIn('QA_WAIT_COMMIT',p.stderr);self.assertIsNone(artifact)
+
+class TerminalHoldTests(unittest.TestCase):
+    def fixture(self,**changes):
+        import hashlib
+        d={'schema':'judun.feature-terminal-hold.v1','status':'HOLD','release_approval':False,'candidate_commit':C,
+           'tree':T['expected_source_tree_sha256'],'plan_sha256':P,'native_receipt_sha256':N['native_qa_receipt_sha256'],
+           'code':'MODEL_TARGET_NOT_PROVEN','trace_counts':{'configured_target':True,'core_target':False,'core_no_fallback':False,'paid_present':5,'paid_target':4,'paid_no_fallback':4}}
+        d.update(changes)
+        raw=(json.dumps(d,sort_keys=True,separators=(',',':'))+'\n').encode()
+        return raw,'refs/heads/judun-feature-hold/'+d['tree']+'-'+hashlib.sha256(raw).hexdigest()
+    def check(self,raw,ref):
+        return w.terminal_hold(raw,ref,C,T['expected_source_tree_sha256'],P,N['native_qa_receipt_sha256'])
+    def test_exact_hold(self):
+        self.assertEqual(self.check(*self.fixture()),'MODEL_TARGET_NOT_PROVEN')
+    def test_wrong_hash(self):
+        raw,ref=self.fixture();self.assertIsNone(self.check(raw+b' ',ref))
+    def test_stale_candidate_plan_receipt(self):
+        for field,value in [('candidate_commit','f'*40),('plan_sha256','f'*64),('native_receipt_sha256','f'*64)]:
+            self.assertIsNone(self.check(*self.fixture(**{field:value})))
+    def test_not_pass_or_approval(self):
+        for changes in ({'status':'PASS'},{'release_approval':True},{'code':'UNKNOWN'}):
+            self.assertIsNone(self.check(*self.fixture(**changes)))
+    def test_wrong_count(self):
+        raw,ref=self.fixture(trace_counts={'configured_target':True,'core_target':False,'core_no_fallback':False,'paid_present':1,'paid_target':4,'paid_no_fallback':4})
+        self.assertIsNone(self.check(raw,ref))
+    def test_live_match_and_no_ready_override(self):
+        raw,ref=self.fixture();refs=Mock(return_value='1'*40+'\t'+ref+'\n');fetch=Mock(return_value=raw)
+        self.assertEqual(w.read_terminal_hold(C,T,P,{**B,**PF},list_refs=refs,fetch=fetch),'MODEL_TARGET_NOT_PROVEN')
+        fetch.assert_called_once_with('1'*40+'/diagnostic.json',8192)
+        for live in (B,{**B,**PN,**PF},{**B,**PF,'native_qa_file_count':97}):
+            self.assertIsNone(w.read_terminal_hold(C,T,P,live,list_refs=refs,fetch=fetch))
+        refs.assert_called_once()
+    def test_stale_evidence_ignored(self):
+        raw,ref=self.fixture(native_receipt_sha256='f'*64)
+        self.assertIsNone(w.read_terminal_hold(C,T,P,{**B,**PF},list_refs=lambda p:'1'*40+'\t'+ref,fetch=lambda *a:raw))
+    def test_wait_early_hold_never_attests(self):
+        t=[0];attest=Mock();read=Mock(return_value={**B,**PF})
+        with self.assertRaisesRegex(ValueError,'QA_WAIT_TERMINAL_HOLD_MODEL_TARGET_NOT_PROVEN'):
+            w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=read,attest=attest,
+                read_hold=lambda b:'MODEL_TARGET_NOT_PROVEN',clock=lambda:t[0],sleep=lambda s:t.__setitem__(0,t[0]+s),max_seconds=10,interval=2)
+        self.assertEqual(t[0],2);attest.assert_not_called();read.assert_called_once()
+    def test_ready_never_reads_hold(self):
+        h=Mock(side_effect=AssertionError('negative lookup on ready'))
+        t=[0]
+        result,_=w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=lambda:B,attest=lambda:receipt(N,F),
+            read_hold=h,clock=lambda:t[0],sleep=lambda s:t.__setitem__(0,t[0]+s),max_seconds=10,interval=2)
+        self.assertEqual(result,receipt(N,F));h.assert_not_called()
+
 if __name__=='__main__':unittest.main()
