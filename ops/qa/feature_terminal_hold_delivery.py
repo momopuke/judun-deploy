@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Publish only deterministic terminal native-model HOLD, using the existing stage delivery timer.
+No business POST, receipt modification, model call, production access or release approval.
+"""
+import base64, hashlib, json, os, re, stat, sys, tempfile
+from pathlib import Path
+from contextlib import ExitStack
+
+FEATURE=Path('/opt/judun-feature-qa')
+PINS={
+    'feature_delivery_worker.py':'3fa74e7963983934a31ce3daa1c4fe55b5a7fb26a6a0e5497d114f6bacfa05c2',
+    'feature_qa_handlers.py':'ad0009bf78944226525b9656ecee610e212cfa2fd6449a4add877fec102303c9',
+    'feature_qa_runner.py':'fc4ca8afe58c454286281f7e81e2613eb1e552f505d05b2e63c5fa4a0ae6e7df',
+    'feature_qa_contract.py':'0148e7899e8889e489257a941817a8bbf572cd8fdaad20e32188043b5f11f199',
+    'feature_evidence.py':'4d6bf57617df87db35079ee63e08d186664377d734ce810c2c8f5bb32c7c855b',
+    'feature_summary.py':'4dec67ef6bc70245216def2a2e9cc34f636b6f344da740a9ed481acbfd7b2fc2',
+}
+HEX=re.compile('[a-f0-9]{64}')
+COMMIT=re.compile('[a-f0-9]{40}')
+THEMES={'g1','g2','g3','g4','g5'}
+
+def need(ok,code):
+    if not ok:raise ValueError(code)
+def sha(b):return hashlib.sha256(b).hexdigest()
+def raw_doc(d):return (json.dumps(d,sort_keys=True,separators=(',',':'))+'\n').encode()
+
+def classify(plan,native,commit):
+    if 'native_model_trace' not in plan['checks']:return None
+    target=plan['target_model']
+    paid=native.get('paid_theme_models')
+    need(type(paid) is dict and set(paid)<=THEMES and all(type(v) is dict for v in paid.values()),'TRACE_SCHEMA')
+    fields={'configured_target':native.get('configured_model')==target,
+            'core_target':native.get('core_model')==target,
+            'core_no_fallback':native.get('core_fallback') is False,
+            'paid_present':len(paid),
+            'paid_target':sum(v.get('model')==target for v in paid.values()),
+            'paid_no_fallback':sum(v.get('fallback') is False for v in paid.values())}
+    if not all(fields[k] for k in ('configured_target','core_target','core_no_fallback')):
+        code='MODEL_TARGET_NOT_PROVEN'
+    elif any(fields[k]!=5 for k in ('paid_present','paid_target','paid_no_fallback')):
+        code='PAID_THEME_TARGET_NOT_PROVEN'
+    else:return None
+    tree=plan['identity']['source_tree_sha256']
+    need(COMMIT.fullmatch(commit) and all(HEX.fullmatch(plan[k]) for k in ('plan_sha256','native_receipt_sha256')) and HEX.fullmatch(tree),'IDENTITY')
+    return {'schema':'judun.feature-terminal-hold.v1','status':'HOLD','code':code,
+            'candidate_commit':commit,'tree':tree,
+            'plan_sha256':plan['plan_sha256'],'native_receipt_sha256':plan['native_receipt_sha256'],
+            'trace_counts':fields,'release_approval':False}
+
+def branch_for(d):
+    need(d.get('status')=='HOLD' and d.get('release_approval') is False and HEX.fullmatch(d['tree']),'NOT_HOLD')
+    return 'refs/heads/judun-feature-hold/'+d['tree']+'-'+sha(raw_doc(d))
+
+def capture(w,h,a,l):
+    with ExitStack() as s:
+        a['existing_lock'](s,w.PULL/'.lock');a['existing_lock'](s,w.STAGE/'.lock');a['existing_lock'](s,w.ROOT/'qa.lock')
+        selected=a['snapshot'](w.STAGE)
+        commit=l['commit_of'](l['fetch'](l['POINTER'],2048));prefix=commit+'/staging/candidate'
+        pub=w.read(w.PUB,8192,False)
+        with tempfile.TemporaryDirectory() as d:
+            ident=l['verified'](l['fetch'](prefix+'.json',8192),l['fetch'](prefix+'.json.sig.b64',1024),pub,w.ORIGINAL_PUB_SHA,Path(d))
+        tree=ident['source_tree_sha256'];need(selected[:2]==(ident['artifact_id'],tree),'STAGE_SELECTION')
+        if os.path.lexists(w.ROOT/(tree+'.feature-qa.receipt.json')):return None
+        r=w.ROOT/(tree+'.receipt.json')
+        if not r.exists():return None
+        path='main/ops/feature-qa-plans/'+tree
+        native=w.read(r,8192)
+        plan=w.validate(l['fetch'](path+'.json',8192),base64.b64decode(b''.join(l['fetch'](path+'.json.sig.b64',1024).split()),validate=True),pub,ident,native)
+        if 'native_model_trace' not in plan['checks']:return None
+        qa=h.module();_,data,token=qa.read_env();qa.Client(token,'',ident).health()
+        doc=classify(plan,h.verify_native(qa,data,plan),commit)
+        need(a['snapshot'](w.STAGE)==selected and l['commit_of'](l['fetch'](l['POINTER'],2048))==commit and sha(w.read(r,8192))==plan['native_receipt_sha256'],'STAGE_CHANGED')
+        return doc
+
+def deliver(x,doc,state,env,remote):
+    raw=raw_doc(doc);ref=branch_for(doc);work=state/('hold-'+sha(raw));work.mkdir(mode=0o700,exist_ok=True);x.secure_dir(work)
+    repo=work/'repo'
+    if not repo.exists():
+        with tempfile.TemporaryDirectory(dir=work) as d:
+            p=Path(d)/'repo';p.mkdir(mode=0o700)
+            x.git(['init','-q'],p,env);x.t.save_new(p/'diagnostic.json',raw)
+            x.git(['add','--','diagnostic.json'],p,env)
+            x.git(['-c','user.name=Judun QA HOLD Export','-c','user.email=judun-qa@users.noreply.github.com','commit','-qm','Stage model QA terminal HOLD; not release approval'],p,env)
+            os.rename(p,repo)
+    x.secure_dir(repo)
+    need(x.git(['ls-tree','-r','--name-only','HEAD'],repo,env).splitlines()==['diagnostic.json'],'TREE_CONTENT')
+    need((repo/'diagnostic.json').read_bytes()==raw and x.git(['hash-object',str(repo/'diagnostic.json')],repo,env)==x.git(['rev-parse','HEAD:diagnostic.json'],repo,env),'CACHE_MISMATCH')
+    head=x.git(['rev-parse','HEAD'],repo,env)
+    def remote_head():
+        z=x.git(['ls-remote','--refs',remote,ref],repo,env)
+        if not z:return ''
+        f=z.split();need(len(f)==2 and f[1]==ref,'REMOTE_REF');return f[0]
+    prior=remote_head();need(not prior or prior==head,'REMOTE_CONFLICT')
+    if not prior:x.git(['push',remote,head+':'+ref],repo,env,180)
+    need(remote_head()==head,'REMOTE_READBACK')
+    return head
+
+def main():
+    need(os.geteuid()==0,'ROOT_REQUIRED');os.umask(0o077)
+    s=FEATURE.lstat();need(stat.S_ISDIR(s.st_mode) and s.st_uid==0 and not(s.st_mode&0o077),'UNSAFE_DIR')
+    for name,pin in PINS.items():
+        p=FEATURE/name;s=p.lstat()
+        need(stat.S_ISREG(s.st_mode) and s.st_uid==0 and s.st_nlink==1 and not(s.st_mode&0o077) and sha(p.read_bytes())==pin,'TOOL_PIN')
+    sys.path.insert(0,str(FEATURE))
+    import feature_delivery_worker as w
+    import feature_qa_handlers as h
+    x=w.original_exporter();x.secure_dir(w.STATE)
+    a=w.load('auto.py',w.AUTO_SHA);l=w.load('launcher.py',w.LAUNCHER_SHA)
+    with ExitStack() as s:
+        lock=w.STATE/'worker.lock';fd=os.open(lock,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600);os.close(fd);x.lock(s,lock)
+        doc=capture(w,h,a,l)
+        if doc is None:print('FEATURE_TERMINAL_HOLD_NOT_PRESENT',flush=True);return
+        head=deliver(x,doc,w.STATE,x.env_for(w.STATE),w.REMOTE)
+        print('FEATURE_TERMINAL_HOLD_EXPORTED',doc['code'],head,flush=True)
+if __name__=='__main__':
+    try:main()
+    except BlockingIOError:print('FEATURE_TERMINAL_HOLD_BUSY')
+    except Exception as e:
+        m=str(e);print('FEATURE_TERMINAL_HOLD_EXPORT_ERROR',m if re.fullmatch('[A-Z0-9_]{3,100}',m) else type(e).__name__)
+        sys.exit(2)
