@@ -1,0 +1,19 @@
+name: feature terminal HOLD delivery offline
+on:
+  push:
+    branches: [ops/feature-hold-delivery-20261128]
+permissions:
+  contents: read
+jobs:
+  offline-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: |
+          cd ops/qa
+          python3 -m py_compile feature_terminal_hold_delivery.py
+          python3 -B -m unittest -v test_feature_terminal_hold_delivery
+          sha256sum feature_terminal_hold_delivery.py
