@@ -216,10 +216,15 @@ def main(commit, *, check_only=False):
     if check_only:
         need(agent.request_commit(agent.fetch) == commit, 'QA_WAIT_SUPERSEDED')
         initial_ready = receipt_ready(json.loads(initial_path.read_bytes()), target, commit, plan_sha)
-        live_ready = build_ready(oidc.fetch_health('/health/build', oidc.github_id_token()), target, plan_sha)
+        live = oidc.fetch_health('/health/build', oidc.github_id_token())
+        live_ready = build_ready(live, target, plan_sha)
+        state = 'EVIDENCE_READY' if initial_ready and live_ready else 'PENDING'
+        if not live_ready:
+            code = read_terminal_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch) if plan_sha is not None else None
+            if code:
+                state = 'TERMINAL_HOLD_' + code
         need(agent.request_commit(agent.fetch) == commit, 'QA_WAIT_SUPERSEDED')
-        print('QA_WAIT_PREFLIGHT_PASS_NOT_RELEASE_APPROVAL',
-              'EVIDENCE_READY' if initial_ready and live_ready else 'PENDING', flush=True)
+        print('QA_WAIT_PREFLIGHT_PASS_NOT_RELEASE_APPROVAL', state, flush=True)
         return
     def attest():
         rb.attest(commit)
