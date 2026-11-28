@@ -147,4 +147,40 @@ class TerminalHoldTests(unittest.TestCase):
             read_hold=h,clock=lambda:t[0],sleep=lambda s:t.__setitem__(0,t[0]+s),max_seconds=10,interval=2)
         self.assertEqual(result,receipt(N,F));h.assert_not_called()
 
+
+class CheckOnlyHoldTests(unittest.TestCase):
+    def test_check_only_reports_hold_without_approval_artifact(self):
+        import contextlib, hashlib, io
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        raw=b'{"fixture":true}'
+        plan_sha=hashlib.sha256(raw).hexdigest()
+        signed=Mock()
+        for code,expected in [('MODEL_TARGET_NOT_PROVEN','TERMINAL_HOLD_MODEL_TARGET_NOT_PROVEN'),(None,'PENDING')]:
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                (root/'judun-staging-readback.json').write_text(json.dumps(receipt(N)))
+                (root/'plan.json').write_bytes(raw)
+                (root/'plan.sig').write_bytes(b'fixture')
+                (root/'keys').mkdir()
+                (root/'keys/release_signing_public.pem').write_bytes(b'fixture')
+                mods={
+                    'staging_request_readback':SimpleNamespace(signed_target=lambda c:T,attest=Mock(side_effect=AssertionError('unexpected attest'))),
+                    'stage_oidc_client':SimpleNamespace(fetch_health=lambda *a:{**B,**PF},github_id_token=lambda:'fixture'),
+                    'staging_deploy_request':SimpleNamespace(fetch=Mock(),request_commit=lambda f:C),
+                    'feature_gate_policy':SimpleNamespace(paths=lambda t:[root/'plan.json',root/'plan.sig'],required=lambda *a:True,signed=signed,ORIGINAL_PIN='fixture',target_identity=lambda t:I),
+                    'feature_qa_contract':SimpleNamespace(decode=lambda r:{'schema':'judun.feature-qa-plan.v1','identity':I})
+                }
+                old=os.getcwd()
+                try:
+                    os.chdir(root)
+                    out=io.StringIO()
+                    with patch.dict(sys.modules,mods),patch.dict(os.environ,{'RUNNER_TEMP':tmp}),patch.object(w,'read_terminal_hold',return_value=code) as hold,contextlib.redirect_stdout(out):
+                        w.main(C,check_only=True)
+                    self.assertEqual(out.getvalue().strip(),'QA_WAIT_PREFLIGHT_PASS_NOT_RELEASE_APPROVAL '+expected)
+                    hold.assert_called_once_with(C,T,plan_sha,{**B,**PF},list_refs=w.git_hold_refs,fetch=mods['staging_deploy_request'].fetch)
+                    self.assertFalse((root/'judun-staging-qa-ready.json').exists())
+                    mods['staging_request_readback'].attest.assert_not_called()
+                finally:os.chdir(old)
+
 if __name__=='__main__':unittest.main()
