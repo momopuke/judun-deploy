@@ -13,7 +13,8 @@ jobs:
         with:
           persist-credentials: false
       - run: |
+          bash -n ops/qa/install_feature_terminal_hold_delivery.sh
           cd ops/qa
           python3 -m py_compile feature_terminal_hold_delivery.py
           python3 -B -m unittest -v test_feature_terminal_hold_delivery
-          sha256sum feature_terminal_hold_delivery.py
+          sha256sum feature_terminal_hold_delivery.py install_feature_terminal_hold_delivery.sh
