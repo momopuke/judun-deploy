@@ -166,6 +166,63 @@ class StagingRequestTest(unittest.TestCase):
         self.assertEqual(self.downloads, [channel.REQUEST])
         self.assertFalse(self.restarts)
 
+    def interrupted_switch(self):
+        stage.prepare(self.root, self.candidate, self.target)
+        self.state.mkdir(exist_ok=True)
+        channel.record_attempt(self.state, self.commit, self.target.name)
+        stage.replace_pointer(self.root, self.target.name)
+        (self.root / ".switch-pending.json").write_text(json.dumps(
+            {"previous": self.previous.name, "target": self.target.name}))
+        return self.state / f"attempt-{self.commit}.json"
+
+    def test_pending_recovery_does_not_depend_on_remote_request(self):
+        attempt = self.interrupted_switch()
+        before = attempt.read_bytes()
+        def unavailable(*args, **kwargs):
+            self.fail("Recovery must not access the network")
+        self.fetch = unavailable
+        self.assertEqual(self.install(), {
+            "status": "recovered_interrupted_switch",
+            "snapshot": self.previous.name})
+        self.assertEqual(stage.verify_snapshot(stage.selection(self.root)), self.previous)
+        self.assertEqual(self.restarts, [self.previous.name])
+        self.assertFalse((self.root / ".switch-pending.json").exists())
+        self.assertEqual(attempt.read_bytes(), before)
+
+    def test_failed_recovery_retains_journal_and_never_fetches(self):
+        attempt = self.interrupted_switch()
+        before = attempt.read_bytes()
+        def unhealthy(release):
+            raise RuntimeError("rollback not healthy")
+        with self.assertRaisesRegex(RuntimeError, "rollback not healthy"):
+            self.install(unhealthy)
+        self.assertEqual(self.downloads, [])
+        self.assertTrue((self.root / ".switch-pending.json").exists())
+        self.assertEqual(attempt.read_bytes(), before)
+        self.assertEqual(self.install()["status"], "recovered_interrupted_switch")
+        self.assertEqual(self.downloads, [])
+
+    def test_recovery_withdrawn_request_and_no_replay(self):
+        self.approve()
+        attempt = self.interrupted_switch()
+        self.files[channel.REQUEST] = b'{"candidate_commit":null}'
+        self.assertEqual(self.install()["status"], "recovered_interrupted_switch")
+        self.assertEqual(self.downloads, [])
+        self.assertEqual(self.install(), {"status": "no_request"})
+        self.files[channel.REQUEST] = json.dumps({"candidate_commit": self.commit}).encode()
+        with self.assertRaisesRegex(ValueError, "already attempted"):
+            self.install()
+        self.assertTrue(attempt.exists())
+        self.assertNotIn(self.prefix + ".cms", self.downloads)
+        self.assertEqual(self.restarts, [self.previous.name])
+
+    def test_dangling_pending_journal_blocks_remote_request(self):
+        (self.root / ".switch-pending.json").symlink_to(self.root / "absent")
+        with self.assertRaises(OSError):
+            self.install()
+        self.assertEqual(self.downloads, [])
+        self.assertEqual(self.restarts, [])
+
     def test_superseded_request_cannot_switch_the_snapshot(self):
         self.approve()
         original_fetch = self.fetch
