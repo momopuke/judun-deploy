@@ -28,6 +28,18 @@ class WaitTests(unittest.TestCase):
         self.assertEqual(reason,'FRESH_TWO_PASS_RECEIPT_READY');self.assertEqual(self.read.call_count,2);self.attest.assert_called_once()
     def test_already_ready_no_network(self):
         _,reason=self.setup_call([],initial=receipt(N,F));self.assertEqual(reason,'INITIAL_RECEIPT_ALREADY_READY');self.read.assert_not_called();self.attest.assert_not_called()
+    def test_resume_rejects_stale_native_hash(self):
+        self.assertFalse(w.same_ready_evidence(receipt(N,F),{**B,'native_qa_receipt_sha256':'f'*64},T,C,P))
+    def test_resume_rejects_stale_feature_hash(self):
+        self.assertFalse(w.same_ready_evidence(receipt(N,F),{**B,'feature_receipt_sha256':'f'*64},T,C,P))
+    def test_resume_accepts_matching_fresh_hashes(self):
+        self.assertTrue(w.same_ready_evidence(receipt(N,F),B,T,C,P))
+    def test_resume_pending_fresh_observation_cannot_reuse_initial_ready(self):
+        t=[0];read=Mock(return_value={**B,**PN,**PF});attest=Mock()
+        with self.assertRaisesRegex(TimeoutError,'TIMEOUT_HOLD'):
+            w.wait(C,T,P,receipt(N,F),pointer=lambda:C,read_build=read,attest=attest,
+                clock=lambda:t[0],sleep=lambda s:t.__setitem__(0,t[0]+s),max_seconds=5,interval=2,reuse_initial=False)
+        self.assertEqual(read.call_count,2);attest.assert_not_called()
     def test_timeout_no_attest(self):
         with self.assertRaisesRegex(TimeoutError,'TIMEOUT_HOLD'): self.setup_call([{**B,**PN,**PF}]*10,limit=5)
         self.attest.assert_not_called()
@@ -111,6 +123,16 @@ class IsolatedEntryTests(unittest.TestCase):
     def test_real_isolated_entry_ready(self):
         p,artifact=self.invoke([],receipt(N),B)
         self.assertEqual(p.returncode,0,p.stderr);self.assertEqual(artifact,receipt(N))
+    def test_real_resume_entry_emits_matching_evidence(self):
+        p,artifact=self.invoke(['--resume'],receipt(N),B)
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(artifact,receipt(N))
+        self.assertIn('RESUMED_MATCHING_TWO_PASS_RECEIPT',p.stdout)
+    def test_check_only_stale_native_hash_is_pending(self):
+        p,artifact=self.invoke(['--check-only'],receipt(N),{**B,'native_qa_receipt_sha256':'f'*64})
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertIn('PENDING',p.stdout)
+        self.assertIsNone(artifact)
     def test_real_isolated_entry_wrong_identity(self):
         p,artifact=self.invoke(['--check-only'],receipt(),{**B,'payment_mode':'ecpay_live'})
         self.assertNotEqual(p.returncode,0);self.assertIn('QA_WAIT_STAGE_IDENTITY_DRIFT',p.stderr);self.assertIsNone(artifact)
@@ -177,7 +199,7 @@ class CheckOnlyHoldTests(unittest.TestCase):
         raw=b'{"fixture":true}'
         plan_sha=hashlib.sha256(raw).hexdigest()
         signed=Mock()
-        for code,expected in [('MODEL_TARGET_NOT_PROVEN','TERMINAL_HOLD_MODEL_TARGET_NOT_PROVEN'),(None,'PENDING')]:
+        for code,expected,resume in [('MODEL_TARGET_NOT_PROVEN','TERMINAL_HOLD_MODEL_TARGET_NOT_PROVEN',False),(None,'PENDING',False),('MODEL_TARGET_NOT_PROVEN','TERMINAL_HOLD_MODEL_TARGET_NOT_PROVEN',True)]:
             with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp)
                 (root/'judun-staging-readback.json').write_text(json.dumps(receipt(N)))
@@ -197,7 +219,7 @@ class CheckOnlyHoldTests(unittest.TestCase):
                     os.chdir(root)
                     out=io.StringIO()
                     with patch.dict(sys.modules,mods),patch.dict(os.environ,{'RUNNER_TEMP':tmp}),patch.object(w,'read_terminal_hold',return_value=code) as hold,contextlib.redirect_stdout(out):
-                        w.main(C,check_only=True)
+                        w.main(C,check_only=not resume,resume=resume)
                     self.assertEqual(out.getvalue().strip(),'QA_WAIT_PREFLIGHT_PASS_NOT_RELEASE_APPROVAL '+expected)
                     hold.assert_called_once_with(C,T,plan_sha,{**B,**PF},list_refs=w.git_hold_refs,fetch=mods['staging_deploy_request'].fetch)
                     self.assertFalse((root/'judun-staging-qa-ready.json').exists())

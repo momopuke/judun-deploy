@@ -234,14 +234,19 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Verify real isolated QA continuation entry on tooling-only main change
+      - name: Resume read-only QA continuation on unchanged protected staging request
+        id: qa_resume
         if: steps.stage_request.outputs.commit != '' && needs.classify-push.outputs.staging_request_changed == 'false' && needs.classify-push.outputs.signed_release_changed == 'false'
         env:
           STAGE_COMMIT: ${{ steps.stage_request.outputs.commit }}
-        run: python3 -I -B p3/staging_qa_wait.py "$STAGE_COMMIT" --check-only
+        run: |
+          python3 -I -B p3/staging_qa_wait.py "$STAGE_COMMIT" --resume
+          if test -f "$RUNNER_TEMP/judun-staging-qa-ready.json"; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
 
-      # Only a new protected staging pointer starts the bounded QA receipt wait.
-      # A release/tooling push never repeats native/feature QA; this job only reads.
+      # A superseding tooling-only run can resume the same read-only wait.
+      # Signed-release verification never runs the staging QA waiter.
       - name: Continue automatically to stable QA evidence on new staging request
         id: qa_wait
         if: steps.stage_request.outputs.commit != '' && needs.classify-push.outputs.staging_request_changed == 'true' && needs.classify-push.outputs.signed_release_changed == 'false'
@@ -249,7 +254,7 @@ jobs:
           STAGE_COMMIT: ${{ steps.stage_request.outputs.commit }}
         run: python3 -I -B p3/staging_qa_wait.py "$STAGE_COMMIT"
       - name: Preserve stable QA evidence for independent review (not approval)
-        if: steps.qa_wait.outcome == 'success'
+        if: steps.qa_wait.outcome == 'success' || steps.qa_resume.outputs.ready == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: judun-staging-qa-ready-${{ steps.stage_request.outputs.commit }}-${{ github.run_attempt }}
