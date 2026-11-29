@@ -12,6 +12,8 @@ on:
       - 'ops/AUTOMATION_BRIDGE.md'
       - 'p3/staging_deploy_request.py'
       - 'p3/test_staging_deploy_request.py'
+      - 'ops/qa/receipt_recovery_condition.py'
+      - 'ops/qa/test_receipt_recovery_condition.py'
       - 'p3/staging_qa_wait.py'
       - 'p3/test_staging_qa_wait.py'
       - '.github/workflows/automation-bridge-tests.yml'
@@ -40,6 +42,17 @@ jobs:
         run: python3 -m unittest discover -s p3 -p 'test_staging_deploy_request.py' -v
       - name: Bounded QA evidence continuation tests
         run: python3 -m unittest discover -s p3 -p 'test_staging_qa_wait.py' -v
+      - name: Native QA receipt recovery with original pinned modules
+        run: |
+          set -Eeuo pipefail
+          D=$(mktemp -d)
+          trap 'rm -rf "$D"' EXIT
+          curl -fsSL --proto '=https' --retry 2 --max-time 45 https://raw.githubusercontent.com/momopuke/judun-deploy/372f6f4951704f4d62ca14578b361e1a27e8179d/ops/qa/stage_qa_auto.py -o "$D/auto.py"
+          curl -fsSL --proto '=https' --retry 2 --max-time 45 https://raw.githubusercontent.com/momopuke/judun-deploy/f8c533a54de669c7d486917c660dfd73c3895b64/ops/qa/qa_receipt_summary.py -o "$D/qa_receipt_summary.py"
+          echo "452ed674c51edf848c7bd4b90c2a5e0be318baa115487cdac4f4804728aeb108  $D/auto.py" | sha256sum -c -
+          echo "b2443e0590b028e0efef9f8494e146bbf6d3f697507fc7c254f57efc22c866e7  $D/qa_receipt_summary.py" | sha256sum -c -
+          cp ops/qa/{receipt_recovery_condition,test_receipt_recovery_condition}.py "$D/"
+          sudo -n python3 -I -B -c 'import sys,unittest;sys.path.insert(0,sys.argv[1]);suite=unittest.defaultTestLoader.loadTestsFromName("test_receipt_recovery_condition");result=unittest.TextTestRunner(verbosity=2).run(suite);sys.exit(not(result.wasSuccessful() and result.testsRun==12 and not result.skipped))' "$D"
       - name: Syntax validation of one-time bootstrap
         run: |
           bash -n ops/bootstrap_staging_github_pull.sh
