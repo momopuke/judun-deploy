@@ -1,0 +1,17 @@
+{
+  "checks": [
+    "vendor_markup",
+    "native_model_trace",
+    "preview_110"
+  ],
+  "identity": {
+    "artifact_id": "JUDUN-1.2.198-QUOTA-RECOVERY-20261130",
+    "build_instance_id": "1.2.198-QUOTA-RECOVERY-20261130",
+    "count": 98,
+    "source_tree_sha256": "cfb294badd93cc0206b7ecb0c5b8beeb9c1ec1242af65e8442074619d1e322ef",
+    "version": "1.2.198"
+  },
+  "max_preview_seconds": 110,
+  "schema": "judun.feature-qa-plan.v1",
+  "target_model": "gemini-4-hydrogen"
+}
