@@ -63,6 +63,27 @@ class WaitTests(unittest.TestCase):
     def test_transport_retry_bounded(self):
         with self.assertRaises(URLError):self.setup_call([URLError("temporary")]*3)
         self.attest.assert_not_called()
+    def test_attestation_transport_failure_retries_complete_readback(self):
+        result, reason = self.setup_call([B,B],[URLError("temporary second read"),receipt(N,F)])
+        self.assertEqual(result,receipt(N,F))
+        self.assertEqual(reason,'FRESH_TWO_PASS_RECEIPT_READY')
+        self.assertEqual(self.attest.call_count,2)
+    def test_attestation_transport_retries_bounded(self):
+        with self.assertRaises(TimeoutError):
+            self.setup_call([B]*4,[TimeoutError("temporary second read")]*4)
+        self.assertEqual(self.attest.call_count,3)
+    def test_mixed_transport_failures_share_budget(self):
+        with self.assertRaises(URLError):
+            self.setup_call([B,URLError("poll"),B,B],[URLError("first"),URLError("second"),receipt(N,F)])
+        self.assertEqual(self.attest.call_count,2)
+    def test_attestation_auth_denial_not_retried(self):
+        with self.assertRaises(HTTPError):
+            self.setup_call([B,B],[HTTPError("https://example.invalid",403,"denied",{},None),receipt(N,F)])
+        self.attest.assert_called_once()
+    def test_attestation_integrity_failure_not_retried(self):
+        with self.assertRaisesRegex(ValueError,'identity mismatch'):
+            self.setup_call([B,B],[ValueError("identity mismatch"),receipt(N,F)])
+        self.attest.assert_called_once()
     def test_auth_denial_not_retried(self):
         with self.assertRaises(HTTPError):self.setup_call([HTTPError("https://example.invalid",403,"denied",{},None)])
         self.assertEqual(self.read.call_count,1)
