@@ -218,7 +218,7 @@ class StagingRequestTest(unittest.TestCase):
 
     def test_dangling_pending_journal_blocks_remote_request(self):
         (self.root / ".switch-pending.json").symlink_to(self.root / "absent")
-        with self.assertRaises(OSError):
+        with self.assertRaisesRegex(ValueError, "Invalid source file"):
             self.install()
         self.assertEqual(self.downloads, [])
         self.assertEqual(self.restarts, [])
