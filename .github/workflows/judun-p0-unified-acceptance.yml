@@ -24,6 +24,8 @@ on:
       - "ops/automation_bridge.py"
       - "ops/staging_recipient_public.pem"
       - "ops/test_automation_bridge.py"
+      - "ops/qa/receipt_recovery_condition.py"
+      - "ops/qa/test_receipt_recovery_condition.py"
       - "ops/activate_existing_staging_pull.sh"
       - "ops/bootstrap_staging_github_pull.sh"
       - "ops/staging-request.json"
@@ -61,6 +63,8 @@ on:
       - "ops/automation_bridge.py"
       - "ops/staging_recipient_public.pem"
       - "ops/test_automation_bridge.py"
+      - "ops/qa/receipt_recovery_condition.py"
+      - "ops/qa/test_receipt_recovery_condition.py"
       - "ops/activate_existing_staging_pull.sh"
       - "ops/bootstrap_staging_github_pull.sh"
       - "ops/staging-request.json"
@@ -123,6 +127,8 @@ jobs:
               "ops/automation_bridge.py",
               "ops/staging_recipient_public.pem",
               "ops/test_automation_bridge.py",
+              "ops/qa/receipt_recovery_condition.py",
+              "ops/qa/test_receipt_recovery_condition.py",
               "ops/activate_existing_staging_pull.sh",
               "ops/bootstrap_staging_github_pull.sh",
               "ops/staging-request.json",
