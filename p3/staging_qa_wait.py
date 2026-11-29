@@ -177,6 +177,15 @@ def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, cloc
                 if code:
                     need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
                     raise ValueError('QA_WAIT_TERMINAL_HOLD_' + code)
+            if ready:
+                # The complete read-only two-pass attestation, including its
+                # final pointer read, shares the same bounded transport budget.
+                # A failed pass can never yield a partial approval artifact.
+                r = attest()
+                need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
+                if receipt_ready(r, target, commit, plan_sha):
+                    return r, 'FRESH_TWO_PASS_RECEIPT_READY'
+                # A changing summary is not approval; wait for the next stable one.
         except (HTTPError, URLError, TimeoutError) as e:
             # Retry only read-only transport failures, not identity/auth failures.
             if isinstance(e, HTTPError) and e.code not in (429, 502, 503, 504):
@@ -186,12 +195,6 @@ def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, cloc
                 raise
             continue
         transient = 0
-        if ready:
-            r = attest()
-            need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
-            if receipt_ready(r, target, commit, plan_sha):
-                return r, 'FRESH_TWO_PASS_RECEIPT_READY'
-            # A changing summary is not approval; wait for the next stable one.
 
 
 def main(commit, *, check_only=False):
