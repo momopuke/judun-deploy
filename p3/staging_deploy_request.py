@@ -198,7 +198,9 @@ def install_pending_request(root, state, config, get, restart, health):
             raw, signature, work, config / "release_signing_public.pem")
         with store_lock(root):
             if os.path.lexists(root / ".switch-pending.json"):
-                recover(root, restart, health)
+                restored = recover(root, restart, health)
+                return {"status": "recovered_interrupted_switch",
+                        "snapshot": restored.name}
             current = verify_snapshot(selection(root))
             if current == target:
                 health(target)
