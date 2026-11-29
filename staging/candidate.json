@@ -1,0 +1,13 @@
+{
+  "schema": "judun.staging-deploy.v1",
+  "base_snapshot": "JUDUN-1.2.197-CORE-PREVIEW-TIMEOUT-RECOVERY-20261128-3ce58d45734dd0681903413f3b8639747215d4007573c2c24a50a0f3a50f9172",
+  "target": {
+    "version": "1.2.198",
+    "artifact_id": "JUDUN-1.2.198-QUOTA-RECOVERY-20261130",
+    "build_instance_id": "1.2.198-QUOTA-RECOVERY-20261130",
+    "source_tree_sha256": "cfb294badd93cc0206b7ecb0c5b8beeb9c1ec1242af65e8442074619d1e322ef",
+    "file_count": 98
+  },
+  "cms_sha256": "2ecafe4b1fc0237514c2456306862e14d4199ebc21fbe407fc5daba7590f781d",
+  "zip_sha256": "2ff19888a08537d2c99f33b48076005a0e98067898c1f17000c05eab7d5ead3f"
+}
