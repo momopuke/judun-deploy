@@ -172,18 +172,32 @@ def record_attempt(state, commit, target):
 
 
 def install_request(root, state, config, get, restart, health):
+    # Local recovery must not depend on GitHub availability or a live request.
+    # Keep the original state -> stage lock order and use the existing verified
+    # rollback/health gate. A recovery invocation never installs a candidate.
+    with store_lock(state):
+        with store_lock(root):
+            if os.path.lexists(root / ".switch-pending.json"):
+                restored = recover(root, restart, health)
+                return {"status": "recovered_interrupted_switch",
+                        "snapshot": restored.name}
+        return install_pending_request(root, state, config, get, restart, health)
+
+
+def install_pending_request(root, state, config, get, restart, health):
+    """Called with the request-state lock already held."""
     commit = request_commit(get)
     if commit is None:
         return {"status": "no_request"}
     prefix = f"{commit}/staging/candidate"
-    with store_lock(state), tempfile.TemporaryDirectory(dir=state) as temporary:
+    with tempfile.TemporaryDirectory(dir=state) as temporary:
         work = Path(temporary)
         raw = get(prefix + ".json", 8192)
         signature = get(prefix + ".json.sig.b64", 1024)
         data, target, expected_current = signed_candidate(
             raw, signature, work, config / "release_signing_public.pem")
         with store_lock(root):
-            if (root / ".switch-pending.json").exists():
+            if os.path.lexists(root / ".switch-pending.json"):
                 recover(root, restart, health)
             current = verify_snapshot(selection(root))
             if current == target:
