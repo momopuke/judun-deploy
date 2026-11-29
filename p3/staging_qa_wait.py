@@ -153,11 +153,12 @@ def git_hold_refs(prefix):
 
 
 def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, clock=time.monotonic, sleep=time.sleep,
-         max_seconds=MAX_SECONDS, interval=POLL_SECONDS, read_hold=None):
+         max_seconds=MAX_SECONDS, interval=POLL_SECONDS, read_hold=None, reuse_initial=True):
     need(type(max_seconds) is int and 0 < max_seconds <= MAX_SECONDS and
          type(interval) is int and 1 <= interval <= POLL_SECONDS, 'QA_WAIT_BOUNDS')
     need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
-    if receipt_ready(initial, target, commit, plan_sha):
+    initial_ready = receipt_ready(initial, target, commit, plan_sha)
+    if initial_ready and reuse_initial:
         return initial, 'INITIAL_RECEIPT_ALREADY_READY'
     deadline = clock() + max_seconds
     transient = 0
@@ -197,7 +198,16 @@ def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, cloc
         transient = 0
 
 
-def main(commit, *, check_only=False):
+def same_ready_evidence(initial, live, target, commit, plan_sha):
+    """A fresh live summary must match the already verified two-pass receipt."""
+    if not receipt_ready(initial, target, commit, plan_sha) or not build_ready(live, target, plan_sha):
+        return False
+    if live['native_qa_receipt_sha256'] != initial['native_qa']['native_qa_receipt_sha256']:
+        return False
+    return plan_sha is None or live['feature_receipt_sha256'] == initial['feature_qa']['feature_receipt_sha256']
+
+
+def main(commit, *, check_only=False, resume=False):
     import staging_request_readback as rb
     import stage_oidc_client as oidc
     import staging_deploy_request as agent
@@ -216,32 +226,43 @@ def main(commit, *, check_only=False):
     initial_path = Path(os.environ['RUNNER_TEMP']) / 'judun-staging-readback.json'
     ready_path = Path(os.environ['RUNNER_TEMP']) / 'judun-staging-qa-ready.json'
     need(not ready_path.exists(), 'QA_WAIT_OUTPUT_ALREADY_EXISTS')
-    if check_only:
+    initial = json.loads(initial_path.read_bytes())
+    if check_only or resume:
         need(agent.request_commit(agent.fetch) == commit, 'QA_WAIT_SUPERSEDED')
-        initial_ready = receipt_ready(json.loads(initial_path.read_bytes()), target, commit, plan_sha)
+        initial_ready = receipt_ready(initial, target, commit, plan_sha)
         live = oidc.fetch_health('/health/build', oidc.github_id_token())
         live_ready = build_ready(live, target, plan_sha)
-        state = 'EVIDENCE_READY' if initial_ready and live_ready else 'PENDING'
+        state = 'EVIDENCE_READY' if initial_ready and live_ready and same_ready_evidence(initial, live, target, commit, plan_sha) else 'PENDING'
         if not live_ready:
             code = read_terminal_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch) if plan_sha is not None else None
             if code:
                 state = 'TERMINAL_HOLD_' + code
         need(agent.request_commit(agent.fetch) == commit, 'QA_WAIT_SUPERSEDED')
         print('QA_WAIT_PREFLIGHT_PASS_NOT_RELEASE_APPROVAL', state, flush=True)
-        return
+        if check_only or state.startswith('TERMINAL_HOLD_'):
+            return
+        if state == 'EVIDENCE_READY':
+            with ready_path.open('x', encoding='utf-8') as output:
+                output.write(json.dumps(initial, sort_keys=True) + '\n')
+            print('QA_WAIT_RECEIPT_READY_NOT_RELEASE_APPROVAL', 'RESUMED_MATCHING_TWO_PASS_RECEIPT', flush=True)
+            return
+        # The prior readback may be stale; never reuse it after a mismatching
+        # fresh observation. Resume only the existing bounded read-only wait.
     def attest():
         rb.attest(commit)
         return json.loads(initial_path.read_bytes())
-    result, reason = wait(commit, target, plan_sha, json.loads(initial_path.read_bytes()),
+    result, reason = wait(commit, target, plan_sha, initial,
         pointer=lambda: agent.request_commit(agent.fetch),
         read_build=lambda: oidc.fetch_health('/health/build', oidc.github_id_token()),
         attest=attest,
-        read_hold=lambda live: read_terminal_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch))
-    ready_path.write_text(json.dumps(result, sort_keys=True) + '\n', encoding='utf-8')
+        read_hold=lambda live: read_terminal_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch),
+        reuse_initial=not resume)
+    with ready_path.open('x', encoding='utf-8') as output:
+        output.write(json.dumps(result, sort_keys=True) + '\n')
     print('QA_WAIT_RECEIPT_READY_NOT_RELEASE_APPROVAL', reason, flush=True)
 
 
 if __name__ == '__main__':
     need(len(sys.argv) in (2, 3) and re.fullmatch(r'[a-f0-9]{40}', sys.argv[1]) is not None
-         and (len(sys.argv) == 2 or sys.argv[2] == '--check-only'), 'QA_WAIT_COMMIT')
-    main(sys.argv[1], check_only=len(sys.argv) == 3)
+         and (len(sys.argv) == 2 or sys.argv[2] in ('--check-only', '--resume')), 'QA_WAIT_COMMIT')
+    main(sys.argv[1], check_only=sys.argv[2:] == ['--check-only'], resume=sys.argv[2:] == ['--resume'])
