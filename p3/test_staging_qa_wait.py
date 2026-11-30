@@ -226,4 +226,66 @@ class CheckOnlyHoldTests(unittest.TestCase):
                     mods['staging_request_readback'].attest.assert_not_called()
                 finally:os.chdir(old)
 
+class NativeTerminalHoldTests(unittest.TestCase):
+    def fixture(self, **changes):
+        import hashlib
+        d = {'schema':'judun.qa-recovery-diagnostic.v2','tree':T['expected_source_tree_sha256'],
+             'candidate_commit':C,'phase':'confirmed','status':'HOLD','code':'TERMINAL_GENERIC_VALUE_ERROR',
+             'detail':{'app_line':4322,'done':6,'total':10}}
+        d.update(changes)
+        raw=(json.dumps(d,sort_keys=True,separators=(',',':'))+'\n').encode()
+        return raw,'refs/heads/judun-qa-diagnostics/'+T['expected_source_tree_sha256']+'-'+hashlib.sha256(raw).hexdigest()
+    def check(self,raw,ref):
+        return w.native_terminal_hold(raw,ref,C,T['expected_source_tree_sha256'])
+    def test_exact_v200_shape(self):
+        self.assertEqual(self.check(*self.fixture()),'TERMINAL_GENERIC_VALUE_ERROR')
+    def test_v1_compatibility(self):
+        import hashlib
+        d=json.loads(self.fixture()[0]);del d['detail'];d['schema']='judun.qa-recovery-diagnostic.v1';d['code']='TERMINAL_PROVIDER'
+        raw=json.dumps(d).encode();ref='refs/heads/judun-qa-diagnostics/'+d['tree']+'-'+hashlib.sha256(raw).hexdigest()
+        self.assertEqual(self.check(raw,ref),'TERMINAL_PROVIDER')
+    def test_reject_nonterminal_and_unbound(self):
+        for changes in ({'status':'WAIT'},{'status':'READY'},{'code':'SAME_CASE_READY'},{'code':'LOCK_BUSY'},
+                        {'code':'ORIGINAL_NOT_ATTEMPTED'},{'candidate_commit':'f'*40},{'tree':'f'*64},
+                        {'code':[]},{'phase':[]},{'release_approval':True},{'schema':'unknown'}):
+            with self.subTest(changes=changes):self.assertIsNone(self.check(*self.fixture(**changes)))
+    def test_reject_hash_and_invalid_detail(self):
+        raw,ref=self.fixture();self.assertIsNone(self.check(raw+b' ',ref))
+        for detail in ({'app_line':True,'done':6,'total':10},{'app_line':4322,'done':11,'total':10},
+                       {'app_line':100001,'done':6,'total':10},{'app_line':4322,'done':6,'total':2001}):
+            self.assertIsNone(self.check(*self.fixture(detail=detail)))
+        self.assertIsNone(self.check(*self.fixture(phase='free_done')))
+    def test_duplicate_json(self):
+        import hashlib
+        raw=self.fixture()[0].replace(b'"status":"HOLD"',b'"status":"WAIT","status":"HOLD"')
+        ref='refs/heads/judun-qa-diagnostics/'+T['expected_source_tree_sha256']+'-'+hashlib.sha256(raw).hexdigest()
+        self.assertIsNone(self.check(raw,ref))
+    def test_live_pending_and_pass_precedence(self):
+        raw,ref=self.fixture();refs=Mock(return_value='1'*40+'\t'+ref);fetch=Mock(return_value=raw)
+        live={**B,**PN,**PF}
+        self.assertEqual(w.read_any_hold(C,T,P,live,list_refs=refs,fetch=fetch),'NATIVE_DIAGNOSTIC_TERMINAL_GENERIC_VALUE_ERROR')
+        refs.assert_called_once();fetch.assert_called_once_with('1'*40+'/diagnostic.json',4096)
+        for live in (B,{**B,**PN,**F},{**B,**PN,**PF,'native_qa_file_count':False}):
+            self.assertIsNone(w.read_native_terminal_hold(C,T,live,list_refs=refs,fetch=fetch))
+        refs.assert_called_once()
+    def test_conflict_not_cause_selection(self):
+        a,ra=self.fixture();b,rb=self.fixture(code='TERMINAL_GENERIC_TIMEOUT_ERROR')
+        self.assertEqual(w.read_native_terminal_hold(C,T,{**B,**PN,**PF},list_refs=lambda p:'1'*40+' '+ra+'\n'+'2'*40+' '+rb,
+            fetch=lambda path,lim:a if path.startswith('1') else b),'NATIVE_DIAGNOSTIC_CONFLICT')
+    def test_wait_stops_without_replay_or_attestation(self):
+        t=[0];a,ref=self.fixture();attest=Mock();pointer=Mock(return_value=C)
+        with self.assertRaisesRegex(ValueError,'QA_WAIT_TERMINAL_HOLD_NATIVE_DIAGNOSTIC_TERMINAL_GENERIC_VALUE_ERROR'):
+            w.wait(C,T,P,receipt(),pointer=pointer,read_build=lambda:{**B,**PN,**PF},attest=attest,
+                   read_hold=lambda live:w.read_any_hold(C,T,P,live,list_refs=lambda p:'1'*40+' '+ref,fetch=lambda *args:a),
+                   clock=lambda:t[0],sleep=lambda s:t.__setitem__(0,t[0]+s),max_seconds=10,interval=2)
+        self.assertEqual(t[0],2);attest.assert_not_called();self.assertEqual(pointer.call_count,3)
+    def test_superseded_after_diagnostic(self):
+        t=[0];a,ref=self.fixture();attest=Mock();pointer=Mock(side_effect=[C,C,'f'*40])
+        with self.assertRaisesRegex(ValueError,'SUPERSEDED'):
+            w.wait(C,T,P,receipt(),pointer=pointer,read_build=lambda:{**B,**PN,**PF},attest=attest,
+                read_hold=lambda live:w.read_any_hold(C,T,P,live,list_refs=lambda p:'1'*40+' '+ref,fetch=lambda *args:a),
+                clock=lambda:t[0],sleep=lambda s:t.__setitem__(0,t[0]+s),max_seconds=10,interval=2)
+        attest.assert_not_called()
+
+
 if __name__=='__main__':unittest.main()
