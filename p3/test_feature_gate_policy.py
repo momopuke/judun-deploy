@@ -32,7 +32,7 @@ class Gate(unittest.TestCase):
   self.target={**self.target,'expected_display_version':'v1.2.196','target_artifact_id':'JUDUN-1.2.196-FIXTURE','target_build_instance_id':'1.2.196-FIXTURE','expected_source_tree_sha256':p.V196_TREE}
   self.paths=p.paths(self.target);self.plan['identity']=p.target_identity(self.target);self.plan['checks']=['vendor_markup'];self.files=dict(zip(self.paths[:2],self.sign(self.plan)))
   with self.assertRaisesRegex(ValueError,'MANDATORY_ALL_CHECKS_REQUIRED'):self.verify()
- def test_other_version_scope(self):t={**self.target,'expected_display_version':'v1.2.199','target_artifact_id':'JUDUN-1.2.199-FIXTURE','target_build_instance_id':'1.2.199-FIXTURE','expected_source_tree_sha256':'f'*64};self.assertFalse(p.required(t,lambda x:False));self.assertTrue(p.required(t,lambda x:x==p.paths(t)[0]))
+ def test_legacy_version_scope(self):t={**self.target,'expected_display_version':'v1.2.194','target_artifact_id':'JUDUN-1.2.194-FIXTURE','target_build_instance_id':'1.2.194-FIXTURE','expected_source_tree_sha256':'f'*64};self.assertFalse(p.required(t,lambda x:False));self.assertTrue(p.required(t,lambda x:x==p.paths(t)[0]))
  def test_v197_mandatory_version_and_tree(self):
   t={**self.target,'expected_display_version':'v1.2.197','target_artifact_id':'JUDUN-1.2.197-FIXTURE','target_build_instance_id':'1.2.197-FIXTURE','expected_source_tree_sha256':'f'*64}
   self.assertTrue(p.required(t,lambda x:False))
@@ -52,5 +52,17 @@ class Gate(unittest.TestCase):
   self.paths=p.paths(self.target);self.plan['identity']=p.target_identity(self.target);self.files={}
   with self.assertRaises(KeyError):self.verify()
   self.plan['checks']=['vendor_markup'];self.files=dict(zip(self.paths[:2],self.sign(self.plan)))
+  with self.assertRaisesRegex(ValueError,'MANDATORY_ALL_CHECKS_REQUIRED'):self.verify()
+ def test_future_lineage_mandatory(self):
+  for v in ('1.2.199','1.2.200','1.2.999','1.2.1000'):
+   t={**self.target,'expected_display_version':'v'+v,'target_artifact_id':'JUDUN-'+v+'-FIXTURE','target_build_instance_id':v+'-FIXTURE','expected_source_tree_sha256':'f'*64}
+   self.assertTrue(p.required(t,lambda x:False))
+ def test_historical_tree_legacy_version_mandatory(self):
+  for tree in (p.V195_TREE,p.V196_TREE,p.V197_TREE,p.V198_TREE,p.V199_TREE):
+   t={**self.target,'expected_display_version':'v1.2.194','target_artifact_id':'JUDUN-1.2.194-FIXTURE','target_build_instance_id':'1.2.194-FIXTURE','expected_source_tree_sha256':tree}
+   self.assertTrue(p.required(t,lambda x:False))
+ def test_future_partial_plan_rejected(self):
+  self.target={**self.target,'expected_display_version':'v1.2.200','target_artifact_id':'JUDUN-1.2.200-FIXTURE','target_build_instance_id':'1.2.200-FIXTURE','expected_source_tree_sha256':'f'*64}
+  self.paths=p.paths(self.target);self.plan['identity']=p.target_identity(self.target);self.plan['checks']=['vendor_markup'];self.files=dict(zip(self.paths[:2],self.sign(self.plan)))
   with self.assertRaisesRegex(ValueError,'MANDATORY_ALL_CHECKS_REQUIRED'):self.verify()
 if __name__=='__main__':unittest.main(verbosity=2)
