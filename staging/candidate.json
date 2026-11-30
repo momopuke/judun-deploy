@@ -1,0 +1,13 @@
+{
+  "schema": "judun.staging-deploy.v1",
+  "base_snapshot": "JUDUN-1.2.200-PROVIDER-PRICE-RECOVERY-V5-20261130-ac4e877b7306c146227b0a53477714d201bb09c60d4fb29ddcaedd40c494eff7",
+  "target": {
+    "version": "1.2.201",
+    "artifact_id": "JUDUN-1.2.201-CORE-PREVIEW-RECOVERY-R6-20261130",
+    "build_instance_id": "1.2.201-CORE-PREVIEW-RECOVERY-R6-20261130",
+    "source_tree_sha256": "bf9c9f2baf2bc5a8488678863c4ed37e91ece12eb86ac4637acca2c970403290",
+    "file_count": 98
+  },
+  "cms_sha256": "f035381a0c33788aba9b3d63cfe667910e9b402036d753447e08c9a49b9abf8b",
+  "zip_sha256": "17d8692000579d294e7f4a73b1d9d18f2c68ad7b039f729587a6d24700f90b33"
+}
