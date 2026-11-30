@@ -144,6 +144,96 @@ def read_terminal_hold(commit, target, plan_sha, live, *, list_refs, fetch):
     return None
 
 
+# Native recovery diagnostics use a separate negative-only transport. They
+# are content-addressed but not signed QA receipts: never approve or replay QA
+# from them. A current authenticated native PASS always takes precedence.
+NATIVE_TERMINAL_CODES = frozenset({
+    'TERMINAL_PROVIDER','TERMINAL_QUOTA','TERMINAL_FORMAT','TERMINAL_OTHER',
+    'TERMINAL_OUTPUT_LIMIT','TERMINAL_CORE_JSON_UNPARSEABLE',
+    *('TERMINAL_GENERIC_'+x for x in (
+        'VALUE_ERROR','TYPE_ERROR','KEY_ERROR','ATTRIBUTE_ERROR','NAME_ERROR',
+        'UNBOUND_LOCAL_ERROR','RUNTIME_ERROR','JSON_DECODE_ERROR','VALIDATION_ERROR',
+        'TIMEOUT_ERROR','DB_OPERATIONAL_ERROR','DB_INTEGRITY_ERROR','SDK_SERVER_ERROR',
+        'SDK_CLIENT_ERROR','SDK_API_ERROR','OS_ERROR','UNKNOWN_EXCEPTION',
+        'LOG_UNAVAILABLE','NO_REFERENCE')),
+})
+NATIVE_PHASES = frozenset({'confirmed','free_done','basic_pending','basic_done',
+                           'promax_pending','promax_done','UNKNOWN'})
+
+
+def native_terminal_hold(raw, ref, commit, tree):
+    if not (type(raw) is bytes and 0 < len(raw) <= 4096):
+        return None
+    if ref != 'refs/heads/judun-qa-diagnostics/'+tree+'-'+hashlib.sha256(raw).hexdigest():
+        return None
+    def pairs(rows):
+        obj = dict(rows)
+        need(len(obj) == len(rows), 'NATIVE_HOLD_DUPLICATE_JSON')
+        return obj
+    try:
+        d = json.loads(raw, object_pairs_hook=pairs)
+    except (ValueError, UnicodeError):
+        return None
+    base = {'schema','tree','candidate_commit','phase','status','code'}
+    if type(d) is not dict:
+        return None
+    if not (d.get('tree') == tree and d.get('candidate_commit') == commit
+            and d.get('status') == 'HOLD' and type(d.get('phase')) is str
+            and d['phase'] in NATIVE_PHASES and type(d.get('code')) is str
+            and d['code'] in NATIVE_TERMINAL_CODES):
+        return None
+    if d.get('schema') == 'judun.qa-recovery-diagnostic.v1' and set(d) == base:
+        return d['code']
+    if d.get('schema') != 'judun.qa-recovery-diagnostic.v2' or set(d) != base|{'detail'}:
+        return None
+    a = d['detail']
+    if not (d['phase'] == 'confirmed' and type(a) is dict
+            and set(a) == {'app_line','done','total'}
+            and all(type(a[k]) is int for k in a)
+            and 0 <= a['app_line'] <= 100000 and 0 <= a['done'] <= a['total'] <= 2000):
+        return None
+    return d['code']
+
+
+def read_native_terminal_hold(commit, target, live, *, list_refs, fetch):
+    # Caller already verifies authenticated live candidate identity; do not
+    # consult historical diagnostics after current native or feature evidence.
+    if not (live.get('native_qa_status') == 'PENDING'
+            and live.get('native_qa_receipt_sha256') == ''
+            and type(live.get('native_qa_file_count')) is int
+            and live['native_qa_file_count'] == 0
+            and live.get('feature_qa_status') != READY):
+        return None
+    tree = target['expected_source_tree_sha256']
+    prefix = 'refs/heads/judun-qa-diagnostics/'+tree+'-'
+    refs = list_refs(prefix)
+    need(type(refs) is str and len(refs) <= 32768, 'NATIVE_HOLD_REF_LIMIT')
+    rows = refs.splitlines()
+    need(len(rows) <= 64, 'NATIVE_HOLD_REF_LIMIT')
+    codes = set()
+    for line in rows:
+        v = line.split()
+        if len(v)!=2 or not re.fullmatch('[a-f0-9]{40}',v[0]) or not re.fullmatch(re.escape(prefix)+'[a-f0-9]{64}',v[1]):
+            continue
+        code = native_terminal_hold(fetch(v[0]+'/diagnostic.json',4096),v[1],commit,tree)
+        if code:
+            codes.add(code)
+    # A diagnostic is a hint, not authenticated proof of the exception.
+    # Preserve conflicting indications as a generic HOLD, never pick a cause.
+    if codes:
+        return 'NATIVE_DIAGNOSTIC_'+(next(iter(codes)) if len(codes)==1 else 'CONFLICT')
+    return None
+
+
+def read_any_hold(commit, target, plan_sha, live, *, list_refs, fetch):
+    native = read_native_terminal_hold(commit,target,live,list_refs=list_refs,fetch=fetch)
+    if native:
+        return native
+    if plan_sha is not None:
+        return read_terminal_hold(commit,target,plan_sha,live,list_refs=list_refs,fetch=fetch)
+    return None
+
+
 def git_hold_refs(prefix):
     import subprocess
     r=subprocess.run(['git','ls-remote','--refs','https://github.com/momopuke/judun-deploy.git',prefix+'*'],
@@ -234,7 +324,7 @@ def main(commit, *, check_only=False, resume=False):
         live_ready = build_ready(live, target, plan_sha)
         state = 'EVIDENCE_READY' if initial_ready and live_ready and same_ready_evidence(initial, live, target, commit, plan_sha) else 'PENDING'
         if not live_ready:
-            code = read_terminal_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch) if plan_sha is not None else None
+            code = read_any_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch)
             if code:
                 state = 'TERMINAL_HOLD_' + code
         need(agent.request_commit(agent.fetch) == commit, 'QA_WAIT_SUPERSEDED')
@@ -255,7 +345,7 @@ def main(commit, *, check_only=False, resume=False):
         pointer=lambda: agent.request_commit(agent.fetch),
         read_build=lambda: oidc.fetch_health('/health/build', oidc.github_id_token()),
         attest=attest,
-        read_hold=lambda live: read_terminal_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch),
+        read_hold=lambda live: read_any_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch),
         reuse_initial=not resume)
     with ready_path.open('x', encoding='utf-8') as output:
         output.write(json.dumps(result, sort_keys=True) + '\n')
