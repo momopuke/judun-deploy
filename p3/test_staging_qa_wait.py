@@ -237,6 +237,10 @@ class NativeTerminalHoldTests(unittest.TestCase):
         return raw,'refs/heads/judun-qa-diagnostics/'+T['expected_source_tree_sha256']+'-'+hashlib.sha256(raw).hexdigest()
     def check(self,raw,ref):
         return w.native_terminal_hold(raw,ref,C,T['expected_source_tree_sha256'])
+    def test_actual_v200_content_addressed_diagnostic(self):
+        raw = "{\"candidate_commit\":\"47a1b77ae12d8adb1a348005bc1f95b12b111835\",\"code\":\"TERMINAL_GENERIC_VALUE_ERROR\",\"detail\":{\"app_line\":4322,\"done\":6,\"total\":10},\"phase\":\"confirmed\",\"schema\":\"judun.qa-recovery-diagnostic.v2\",\"status\":\"HOLD\",\"tree\":\"ac4e877b7306c146227b0a53477714d201bb09c60d4fb29ddcaedd40c494eff7\"}\n".encode()
+        ref = 'refs/heads/judun-qa-diagnostics/ac4e877b7306c146227b0a53477714d201bb09c60d4fb29ddcaedd40c494eff7-46a1cf2204057b5d92fb8437f9b3134cd9b40697fdfaae93ed4189bff06e3fd1'
+        self.assertEqual(w.native_terminal_hold(raw,ref,'47a1b77ae12d8adb1a348005bc1f95b12b111835','ac4e877b7306c146227b0a53477714d201bb09c60d4fb29ddcaedd40c494eff7'),'TERMINAL_GENERIC_VALUE_ERROR')
     def test_exact_v200_shape(self):
         self.assertEqual(self.check(*self.fixture()),'TERMINAL_GENERIC_VALUE_ERROR')
     def test_v1_compatibility(self):

@@ -172,14 +172,14 @@ def native_terminal_hold(raw, ref, commit, tree):
         return obj
     try:
         d = json.loads(raw, object_pairs_hook=pairs)
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, RecursionError):
         return None
     base = {'schema','tree','candidate_commit','phase','status','code'}
     if type(d) is not dict:
         return None
     if not (d.get('tree') == tree and d.get('candidate_commit') == commit
             and d.get('status') == 'HOLD' and type(d.get('phase')) is str
-            and d['phase'] in NATIVE_PHASES and type(d.get('code')) is str
+            and d['phase'] == 'confirmed' and type(d.get('code')) is str
             and d['code'] in NATIVE_TERMINAL_CODES):
         return None
     if d.get('schema') == 'judun.qa-recovery-diagnostic.v1' and set(d) == base:
@@ -226,10 +226,10 @@ def read_native_terminal_hold(commit, target, live, *, list_refs, fetch):
 
 
 def read_any_hold(commit, target, plan_sha, live, *, list_refs, fetch):
-    native = read_native_terminal_hold(commit,target,live,list_refs=list_refs,fetch=fetch)
-    if native:
-        return native
     if plan_sha is not None:
+        native = read_native_terminal_hold(commit,target,live,list_refs=list_refs,fetch=fetch)
+        if native:
+            return native
         return read_terminal_hold(commit,target,plan_sha,live,list_refs=list_refs,fetch=fetch)
     return None
 
