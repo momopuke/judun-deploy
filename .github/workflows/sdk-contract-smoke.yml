@@ -1,42 +1,23 @@
-name: Offline public SDK contract smoke
+name: Export public pinned SDK wheelhouse
 on:
   push:
     branches: [qa/sdk-contract-r6-20261130]
     paths: [.github/workflows/sdk-contract-smoke.yml]
 permissions: {}
 jobs:
-  sdk:
+  wheelhouse:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
-      - name: Install pinned public dependency
+      - name: Download public wheels for Python 3.13
         run: |
-          python3 -m venv "$RUNNER_TEMP/sdk-venv"
-          "$RUNNER_TEMP/sdk-venv/bin/python" -m pip install --disable-pip-version-check --index-url https://pypi.org/simple 'google-genai==2.19.0' 'pydantic==2.13.4'
-      - name: Check public SDK types locally without API calls
-        run: |
-          "$RUNNER_TEMP/sdk-venv/bin/python" -I - <<'PY'
-          from importlib.metadata import version
-          from google.genai import types
-          assert version("google-genai") == "2.19.0"
-          assert version("pydantic") == "2.13.4"
-          base = types.GenerateContentConfig()
-          config = base.model_copy(update={"candidate_count": 1})
-          config = config.model_copy(update={"http_options": types.HttpOptions(timeout=15000, retry_options=types.HttpRetryOptions(attempts=1))})
-          assert base.candidate_count is None
-          assert config.candidate_count == 1
-          assert config.http_options.timeout == 15000
-          assert config.http_options.retry_options.attempts == 1
-          wire = config.model_dump(mode="json", exclude_none=True, by_alias=True)
-          assert wire
-          for reason in ("STOP", "MAX_TOKENS", "SAFETY", "RECITATION"):
-              response = types.GenerateContentResponse.model_validate({"candidates": [{"finish_reason": reason, "content": {"role": "model", "parts": [{"text": "synthetic"}]}}]})
-              assert len(response.candidates) == 1
-              assert response.candidates[0].finish_reason.value == reason
-              if reason == "STOP":
-                  assert response.text == "synthetic"
-          blocked = types.GenerateContentResponse.model_validate({"prompt_feedback": {"block_reason": "SAFETY"}})
-          assert blocked.prompt_feedback.block_reason.value == "SAFETY"
-          assert not blocked.candidates
-          print("PUBLIC_SDK_CONFIG_AND_RESPONSE_TYPES_PASS; NO_PROVIDER_CALL; NO_PRIVATE_SOURCE")
-          PY
+          mkdir -p "$RUNNER_TEMP/sdk-wheels"
+          python3 -m pip download --disable-pip-version-check --index-url https://pypi.org/simple --only-binary=:all: --python-version 3.13 --platform manylinux2014_x86_64 --platform manylinux_2_34_x86_64 --implementation cp --abi cp313 --dest "$RUNNER_TEMP/sdk-wheels" 'google-genai==2.19.0' 'pydantic==2.13.4'
+          cd "$RUNNER_TEMP/sdk-wheels"
+          sha256sum *.whl > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: public-sdk-wheelhouse-cp313
+          path: ${{ runner.temp }}/sdk-wheels/
+          retention-days: 1
+          if-no-files-found: error
