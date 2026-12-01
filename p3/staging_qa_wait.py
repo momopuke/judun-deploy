@@ -85,7 +85,7 @@ def receipt_ready(r, target, commit, plan_sha):
     return True
 
 
-def terminal_hold(raw, ref, commit, tree, plan_sha, receipt_sha):
+def terminal_hold(raw, ref, commit, tree, plan_sha, receipt_sha, *, functional=False):
     # A diagnostic is negative-only: never a substitute for signed plan,
     # authenticated live summary, feature PASS, or independent approval.
     if not (type(raw) is bytes and 0 < len(raw) <= 8192):
@@ -100,13 +100,21 @@ def terminal_hold(raw, ref, commit, tree, plan_sha, receipt_sha):
         d = json.loads(raw, object_pairs_hook=pairs)
     except (ValueError, UnicodeError):
         return None
-    if type(d) is not dict or set(d) != {'schema','status','code','release_approval','candidate_commit','tree','plan_sha256','native_receipt_sha256','trace_counts'}:
+    common = {'schema','status','code','release_approval','candidate_commit','tree','plan_sha256','native_receipt_sha256'}
+    if type(d) is not dict or set(d) != (common if functional else common|{'trace_counts'}):
         return None
-    if not (d['schema']=='judun.feature-terminal-hold.v1' and d['status']=='HOLD' and
+    schema = 'judun.feature-terminal-hold.v2' if functional else 'judun.feature-terminal-hold.v1'
+    if not (d['schema']==schema and d['status']=='HOLD' and
             d['release_approval'] is False and d['candidate_commit']==commit and d['tree']==tree and
             d['plan_sha256']==plan_sha and d['native_receipt_sha256']==receipt_sha and
             hash_ok(plan_sha) and hash_ok(receipt_sha)):
         return None
+    if functional:
+        # Negative-only evidence, scoped to the exact signed V2 plan. An
+        # allowed fallback or different paid-theme route is not a failure.
+        codes = {'CORE_TRACE','CONFIGURED_MODEL_NOT_PROVEN','CORE_MODEL_NOT_ALLOWED',
+                 'CORE_FALLBACK_NOT_PROVEN','FRESH_CORE_MODEL_NOT_PROVEN'}
+        return d['code'] if type(d['code']) is str and d['code'] in codes else None
     t=d['trace_counts']
     if type(t) is not dict or set(t)!={'configured_target','core_target','core_no_fallback','paid_present','paid_target','paid_no_fallback'}:
         return None
@@ -121,12 +129,13 @@ def terminal_hold(raw, ref, commit, tree, plan_sha, receipt_sha):
     return code if code and d['code']==code else None
 
 
-def read_terminal_hold(commit, target, plan_sha, live, *, list_refs, fetch):
+def read_terminal_hold(commit, target, plan_sha, live, *, list_refs, fetch, functional=False):
     if plan_sha is None or live.get('native_qa_status')!='PASS' or not hash_ok(live.get('native_qa_receipt_sha256')):
         return None
     if live.get('native_qa_file_count')!=target['expected_managed_file_count']:
         return None
-    if live.get('feature_qa_status')==READY:
+    if (live.get('feature_qa_status')==READY and
+            (not functional or live.get('feature_plan_sha256')==plan_sha)):
         return None
     tree=target['expected_source_tree_sha256']
     prefix='refs/heads/judun-feature-hold/'+tree+'-'
@@ -134,13 +143,19 @@ def read_terminal_hold(commit, target, plan_sha, live, *, list_refs, fetch):
     need(type(refs) is str and len(refs)<=32768,'QA_HOLD_REF_LIMIT')
     rows=refs.splitlines()
     need(len(rows)<=16,'QA_HOLD_REF_LIMIT')
+    codes = set()
     for line in rows:
         v=line.split()
         if len(v)!=2 or not re.fullmatch('[a-f0-9]{40}',v[0]) or not re.fullmatch(re.escape(prefix)+'[a-f0-9]{64}',v[1]):
             continue
         raw=fetch(v[0]+'/diagnostic.json',8192)
-        code=terminal_hold(raw,v[1],commit,tree,plan_sha,live['native_qa_receipt_sha256'])
-        if code:return code
+        code=terminal_hold(raw,v[1],commit,tree,plan_sha,live['native_qa_receipt_sha256'],functional=functional)
+        if code:
+            if not functional:
+                return code
+            codes.add(code)
+    if codes:
+        return next(iter(codes)) if len(codes)==1 else 'FUNCTIONAL_DIAGNOSTIC_CONFLICT'
     return None
 
 
@@ -225,12 +240,12 @@ def read_native_terminal_hold(commit, target, live, *, list_refs, fetch):
     return None
 
 
-def read_any_hold(commit, target, plan_sha, live, *, list_refs, fetch):
+def read_any_hold(commit, target, plan_sha, live, *, list_refs, fetch, functional=False):
     native = read_native_terminal_hold(commit,target,live,list_refs=list_refs,fetch=fetch)
     if native:
         return native
     if plan_sha is not None:
-        return read_terminal_hold(commit,target,plan_sha,live,list_refs=list_refs,fetch=fetch)
+        return read_terminal_hold(commit,target,plan_sha,live,list_refs=list_refs,fetch=fetch,**({'functional':True} if functional else {}))
     return None
 
 
@@ -306,12 +321,20 @@ def main(commit, *, check_only=False, resume=False):
     target = rb.signed_target(commit)
     paths = policy.paths(target)
     plan_sha = None
+    functional = False
     if policy.required(target, lambda p: Path(p).is_file()):
         raw = Path(paths[0]).read_bytes()
         need(0 < len(raw) <= 8192, 'QA_WAIT_PLAN_SIZE')
         policy.signed(raw, Path(paths[1]).read_bytes(), Path('keys/release_signing_public.pem').read_bytes(), policy.ORIGINAL_PIN)
         plan = decode(raw)
-        need(plan.get('schema') == 'judun.feature-qa-plan.v1' and plan.get('identity') == policy.target_identity(target), 'QA_WAIT_PLAN_IDENTITY')
+        need(type(plan) is dict and plan.get('schema') in ('judun.feature-qa-plan.v1','judun.feature-qa-plan.v2')
+             and plan.get('identity') == policy.target_identity(target), 'QA_WAIT_PLAN_IDENTITY')
+        functional = plan['schema']=='judun.feature-qa-plan.v2'
+        if functional:
+            # Requires the reviewed V2 contract to be installed. No permissive
+            # fallback to V1 when the updated validator is unavailable.
+            from feature_qa_contract import plan_scope
+            need(plan_scope(plan).get('model_policy')=='functional_core_with_signed_routes','QA_WAIT_FUNCTIONAL_SCOPE')
         plan_sha = hashlib.sha256(raw).hexdigest()
     initial_path = Path(os.environ['RUNNER_TEMP']) / 'judun-staging-readback.json'
     ready_path = Path(os.environ['RUNNER_TEMP']) / 'judun-staging-qa-ready.json'
@@ -324,7 +347,7 @@ def main(commit, *, check_only=False, resume=False):
         live_ready = build_ready(live, target, plan_sha)
         state = 'EVIDENCE_READY' if initial_ready and live_ready and same_ready_evidence(initial, live, target, commit, plan_sha) else 'PENDING'
         if not live_ready:
-            code = read_any_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch)
+            code = read_any_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch,functional=functional)
             if code:
                 state = 'TERMINAL_HOLD_' + code
         need(agent.request_commit(agent.fetch) == commit, 'QA_WAIT_SUPERSEDED')
@@ -345,7 +368,7 @@ def main(commit, *, check_only=False, resume=False):
         pointer=lambda: agent.request_commit(agent.fetch),
         read_build=lambda: oidc.fetch_health('/health/build', oidc.github_id_token()),
         attest=attest,
-        read_hold=lambda live: read_any_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch),
+        read_hold=lambda live: read_any_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch,functional=functional),
         reuse_initial=not resume)
     with ready_path.open('x', encoding='utf-8') as output:
         output.write(json.dumps(result, sort_keys=True) + '\n')

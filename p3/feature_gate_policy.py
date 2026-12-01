@@ -3,7 +3,7 @@ Does not alter the original three-file production release contract.
 """
 import base64,re
 from feature_evidence import need,sha,identity,hash_ok,verify_review,ORIGINAL_PIN
-from feature_qa_contract import decode,verify_signature,ALLOWED
+from feature_qa_contract import decode,verify_signature,ALLOWED,plan_scope,FUNCTIONAL_POLICY
 V195_TREE='36c9920d2bab3e66defca3d5da10c600a4188f4b887ae2206bf741e95de3a292'
 
 V196_TREE='e9980a9cf1c0afa3f7ed052f80ff5f65e9d63f429607dd24839093e1790a9305'
@@ -37,9 +37,10 @@ def signed(raw,sig_b64,pub,pin):
 
 def verify(target,read_blob,public_key,attested,*,pin=ORIGINAL_PIN):
     i=target_identity(target);p,ps,r,rs=paths(target);raw=read_blob(p,8192);signed(raw,read_blob(ps,1024),public_key,pin);plan=decode(raw)
-    need(type(plan) is dict and set(plan)=={'schema','identity','checks','target_model','max_preview_seconds'} and plan['schema']=='judun.feature-qa-plan.v1' and plan['identity']==i,'FEATURE_PLAN_IDENTITY')
+    scope=plan_scope(plan)
+    need(plan['identity']==i,'FEATURE_PLAN_IDENTITY')
     checks=plan['checks'];need(type(checks) is list and 0<len(checks)<=len(ALLOWED) and all(type(x) is str and x in ALLOWED for x in checks) and len(set(checks))==len(checks),'FEATURE_PLAN_CHECKS')
-    need(not mandatory(i) or set(checks)==set(ALLOWED),'MANDATORY_ALL_CHECKS_REQUIRED')
+    need(not (mandatory(i) or scope) or set(checks)==set(ALLOWED),'MANDATORY_ALL_CHECKS_REQUIRED')
     need('preview_110' not in checks or 'native_model_trace' in checks,'FEATURE_PLAN_DEPENDENCY')
     need(type(plan['target_model']) is str and re.fullmatch(r'gemini-[a-z0-9.-]{1,100}',plan['target_model']) and type(plan['max_preview_seconds']) is int and 30<=plan['max_preview_seconds']<=900,'FEATURE_PLAN_LIMITS')
     n=attested.get('native_qa') or {};builds=attested.get('feature_qa_builds')
@@ -48,5 +49,5 @@ def verify(target,read_blob,public_key,attested,*,pin=ORIGINAL_PIN):
     f=builds[0];need(hash_ok(f.get('feature_receipt_sha256')) and f.get('feature_plan_sha256')==sha(raw),'FEATURE_RECEIPT_REQUIRED')
     proof={'identity':i,'native_receipt_sha256':n['native_qa_receipt_sha256'],'plan_sha256':sha(raw),'feature_receipt_sha256':f['feature_receipt_sha256'],'feature_qa_status':'EVIDENCE_READY_NOT_RELEASE_APPROVAL'}
     approval=read_blob(r,8192);sig=base64.b64decode(b''.join(read_blob(rs,1024).split()),validate=True)
-    need(verify_review(approval,sig,public_key,proof,target['candidate_acceptance_sha256'],*builds,pin=pin),'FEATURE_REVIEW_REQUIRED')
+    need(verify_review(approval,sig,public_key,proof,target['candidate_acceptance_sha256'],*builds,pin=pin,functional=scope.get('model_policy')==FUNCTIONAL_POLICY),'FEATURE_REVIEW_REQUIRED')
     return proof['feature_receipt_sha256']
