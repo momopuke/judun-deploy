@@ -288,14 +288,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Bind the original signed maintenance request and live OIDC receipt
-        id: commission
         run: |
+          set -Eeuo pipefail
+          proof="$RUNNER_TEMP/judun-maintenance-commission-proof.json"
+          test ! -e "$proof"
           python3 -I -B p3/maintenance_commission_verify.py
-          if test -f "$RUNNER_TEMP/judun-maintenance-commission-proof.json"; then
-            echo 'proof=true' >> "$GITHUB_OUTPUT"
-          fi
+          test -s "$proof"
       - name: Preserve commissioning proof, not release approval
-        if: steps.commission.outputs.proof == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: judun-maintenance-commission-proof
