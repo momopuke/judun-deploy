@@ -1,0 +1,20 @@
+name: Judun maintenance commissioning offline checks
+on:
+  pull_request:
+    paths:
+      - 'p3/maintenance_commission_verify.py'
+      - 'p3/test_maintenance_commission_verify.py'
+      - '.github/workflows/maintenance-commission-offline.yml'
+      - '.github/workflows/verify-v1286-live.yml'
+permissions:
+  contents: read
+jobs:
+  maintenance-commission-offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Six targeted read-only proof checks (no OIDC token)
+        run: python3 -m unittest discover -s p3 -p 'test_maintenance_commission_verify.py' -v
