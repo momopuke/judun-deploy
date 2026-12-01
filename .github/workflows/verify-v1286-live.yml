@@ -280,7 +280,7 @@ jobs:
     needs: [classify-push]
     if: needs.classify-push.outputs.maintenance_only == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 16
     permissions:
       contents: read
       id-token: write

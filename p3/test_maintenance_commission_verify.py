@@ -12,7 +12,7 @@ class Commission(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         dest = Path(cls.tmp.name)
-        q.extract_reviewed(q.get(q.INSTALLER,65536),dest)
+        q.extract_feature_reviewed(q.FEATURE_BUNDLE.read_bytes(),dest)
         sys.path.insert(0,str(dest))
         import maintenance_gate
         import maintenance_oidc_receipt
@@ -56,7 +56,29 @@ class Commission(unittest.TestCase):
                 q.commissioning_commit(p)
 
     def test_exact_binding(self):
-        self.assertEqual(self.proof()['result'],'OIDC_HOST_LEDGER_GIT_BOUND_NOT_RELEASE_APPROVAL')
+        proof=self.proof()
+        self.assertEqual(proof['result'],'OIDC_HOST_LEDGER_GIT_BOUND_NOT_RELEASE_APPROVAL')
+        self.assertEqual((proof['operation'],proof['operation_result']),('attest_r2','ATTESTED'))
+
+    def test_feature_bundle_pin(self):
+        with self.assertRaisesRegex(ValueError,'FEATURE_BUNDLE_PIN'):
+            q.extract_feature_reviewed(b'wrong',Path(self.tmp.name))
+
+    def test_feature_diagnostic_receipt(self):
+        self.req.update(operation='inspect_feature_extraction',plan_sha256='5'*64)
+        self.raw=self.delivery.canonical(self.req)
+        receipt={k:self.req[k] for k in ('request_id','artifact','tree','receipt_sha256','operation')}
+        receipt.update(request_sha256=q.sha(self.raw),status='PASS',result='FEATURE_STORED_COUNT_MISMATCH')
+        self.body=self.delivery.envelope(self.commit,self.raw,receipt)
+        self.build['maintenance_receipt']=self.summary.derive(self.raw,receipt,{'status':'GIT_DELIVERY_READBACK_ONLY','request_commit':self.commit,'delivery_commit':self.head,'delivery_sha256':q.sha(self.body),'receipt_sha256':q.sha(self.delivery.canonical(receipt))})
+        proof=self.proof()
+        self.assertEqual(proof['operation_result'],'FEATURE_STORED_COUNT_MISMATCH')
+        self.assertEqual(proof['result'],'OIDC_HOST_LEDGER_GIT_BOUND_NOT_RELEASE_APPROVAL')
+        with self.assertRaises(ValueError):self.proof(body=self.body.replace(b'FEATURE_STORED_COUNT_MISMATCH',b'ATTESTED'))
+
+    def test_mutation_never_accepted(self):
+        self.req['operation']='reconcile_existing_native_summary'
+        with self.assertRaisesRegex(ValueError,'READONLY_COMMISSIONING_ONLY'):self.proof()
 
     def test_wrong_delivery_commit(self):
         a=copy.deepcopy(self.build)
