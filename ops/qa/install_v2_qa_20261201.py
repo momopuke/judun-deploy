@@ -2,7 +2,7 @@
 """One-time, narrowly scoped V2 QA module transaction; no new plan or business call.
 Requires original host operator. Only original /opt/judun-feature-qa modules change.
 """
-import ast,base64,ctypes,fcntl,hashlib,json,os,re,stat,subprocess,sys,tempfile
+import ast,base64,ctypes,fcntl,hashlib,json,os,re,stat,subprocess,sys,tempfile,time
 from contextlib import ExitStack
 from pathlib import Path
 from urllib.request import Request,build_opener,HTTPRedirectHandler,ProxyHandler
@@ -109,7 +109,7 @@ def sync_dir(p):
     fd=os.open(p,os.O_DIRECTORY|os.O_RDONLY)
     try:os.fsync(fd)
     finally:os.close(fd)
-def ctl(*args):return subprocess.check_output(['systemctl',*args],text=True,timeout=40).strip()
+def ctl(*args,timeout=40):return subprocess.check_output(['systemctl',*args],text=True,timeout=timeout).strip()
 def active(u):return ctl('show',u,'-p','ActiveState','--value')=='active'
 def proc():
     out=[]
@@ -117,7 +117,7 @@ def proc():
         need(active(u),'SITE_OR_GATEWAY_INACTIVE');out.append(ctl('show',u,'-p','MainPID','-p','InvocationID'))
     return out
 
-def host_units():
+def host_units(*,require_active_timers=True):
     for u,pin in UNIT_PINS.items():
         p=Path('/etc/systemd/system')/u;need(sha(read(p,False))==pin,'UNIT_PIN');need(ctl('show',u,'-p','FragmentPath','--value')==str(p),'UNIT_FRAGMENT')
         expected='/etc/systemd/system/judun-stage-feature-delivery.service.d/96-terminal-hold.conf' if u=='judun-stage-feature-delivery.service' else ''
@@ -125,7 +125,7 @@ def host_units():
         if expected:need(read(Path(expected),False)==b'[Service]\nExecStartPost=-/usr/bin/python3 -I -B /opt/judun-feature-qa/feature_terminal_hold_delivery.py\n','DROPIN_PIN')
         if u.endswith('.service'):
             need(ctl('show',u,'-p','ProtectSystem','--value')=='strict' and ctl('show',u,'-p','NoNewPrivileges','--value')=='yes','UNIT_SANDBOX')
-    need(all(active(u) for u in TIMERS),'FEATURE_TIMER_INACTIVE')
+    if require_active_timers:need(all(active(u) for u in TIMERS),'FEATURE_TIMER_INACTIVE')
     need(active('judun-staging-pull.timer') and active('judun-autodeploy.timer'),'ORIGINAL_TIMER_INACTIVE')
 def lock(stack,p):
     fd=os.open(p,os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK);stack.callback(os.close,fd);s=os.fstat(fd)
@@ -172,50 +172,145 @@ def original_request():
     need(json.loads(fetch('main/ops/staging-request.json',2048))=={'candidate_commit':CAND},'STAGE_POINTER')
     need(sha(fetch('main/ops/feature-qa-plans/'+TREE+'.json',8192))==PLAN,'ORIGINAL_PLAN_CHANGED')
 
-def replace_transaction(source,replacement,raw,result,check_before,check_after):
-    """All modules visible as one directory generation; original timer scope only."""
-    swapped=False;keep=False;timers_stopped=False
+def journal_path(source):
+    return source.parent / ('.'+source.name+'-v2-transaction.json')
+
+def journal_write(path,record,*,initial=False):
+    # Parent is root-owned, nonwritable to other users. No path from remote input.
+    safe_dir(path.parent,False)
+    raw=(json.dumps(record,sort_keys=True,separators=(',',':'))+'\n').encode()
+    need(len(raw)<=32768,'TRANSACTION_RECORD_SIZE')
+    fd,name=tempfile.mkstemp(prefix=path.name+'.',dir=path.parent)
+    tmp=Path(name)
     try:
-        timers_stopped=True;ctl('stop',*TIMERS)
-        need(all(ctl('show',u,'-p','ActiveState','--value') in ('inactive','failed') for u in SERVICES),'FEATURE_SERVICE_BUSY')
-        check_before()
-        exchange(source,replacement);swapped=True;sync_dir(source.parent)
+        with os.fdopen(fd,'wb') as f:
+            f.write(raw);f.flush();os.fchmod(f.fileno(),0o600);os.fsync(f.fileno())
+        if initial:
+            os.link(tmp,path,follow_symlinks=False);tmp.unlink()
+        else:
+            read(path,limit=32768);os.replace(tmp,path)
+        sync_dir(path.parent)
+    finally:
+        if tmp.exists():tmp.unlink()
+
+def generation(p):
+    # Full private generation, including unrelated retained regular files.
+    safe_dir(p)
+    out={}
+    for f in p.iterdir():
+        if f.name=='__pycache__':safe_dir(f);continue
+        out[f.name]={'sha256':sha(read(f)), 'mode':stat.S_IMODE(f.lstat().st_mode)}
+    need(len(out)<=64,'GENERATION_FILE_LIMIT')
+    return out
+
+def quiet(timeout=45):
+    # No service stops/kills. Timer stop does not cancel an admitted service.
+    # Caller retains canonical locks. A queued or running service is a HOLD.
+    end=time.monotonic()+timeout
+    def probe(*args):
+        remaining=end-time.monotonic();need(remaining>0,'RECOVERY_QUIESCENCE_HOLD')
+        return ctl(*args,timeout=min(5,remaining))
+    while True:
+        states=[probe('show',u,'-p','ActiveState','--value') for u in (*TIMERS,*SERVICES)]
+        jobs=probe('list-jobs','--no-legend','--no-pager').splitlines()
+        queued=any(len(row.split())>=2 and row.split()[1] in (*TIMERS,*SERVICES) for row in jobs)
+        if all(x in ('inactive','failed') for x in states) and not queued:return
+        if time.monotonic()>=end:raise ValueError('RECOVERY_QUIESCENCE_HOLD')
+        time.sleep(min(1,max(0,end-time.monotonic())))
+
+def record_for(source,replacement):
+    need(replacement.parent==source.parent and replacement.name.startswith('.judun-feature-qa-v2-backup-'),'BACKUP_PATH')
+    return {'schema':'judun.qa-module-transaction.v2','status':'PENDING','source':source.name,'backup':replacement.name,'old':generation(source),'new':generation(replacement),'timers':list(TIMERS),'candidate':CAND,'tree':TREE,'plan':PLAN,'native':NATIVE}
+
+def load_record(source):
+    j=journal_path(source);r=json.loads(read(j,limit=32768))
+    need(type(r) is dict and set(r)=={'schema','status','source','backup','old','new','timers','candidate','tree','plan','native'} and r['schema']=='judun.qa-module-transaction.v2' and r['status'] in ('PENDING','COMMITTED','ROLLED_BACK'),'TRANSACTION_RECORD')
+    need(r['source']==source.name and type(r['backup']) is str and re.fullmatch(r'\.judun-feature-qa-v2-backup-[A-Za-z0-9_-]+',r['backup']) and r['timers']==list(TIMERS) and (r['candidate'],r['tree'],r['plan'],r['native'])==(CAND,TREE,PLAN,NATIVE),'TRANSACTION_BINDING')
+    need(type(r['old']) is dict and type(r['new']) is dict and r['old']!=r['new'],'TRANSACTION_GENERATIONS')
+    for key,pins in (('old',OLD),('new',{**OLD,**NEW})):
+        g=r[key];need(all(type(g.get(n)) is dict and g[n].get('sha256')==pin for n,pin in pins.items()),'TRANSACTION_MODULE_PIN')
+    return r
+
+def recover(source,record,check_recovery):
+    j=journal_path(source);backup=source.parent/record['backup']
+    # Never exchange or start timers until generation and original scope agree.
+    check_recovery()
+    a,b=generation(source),generation(backup)
+    need((a,b) in ((record['old'],record['new']),(record['new'],record['old'])),'RECOVERY_GENERATION_DRIFT')
+    ctl('stop',*TIMERS)
+    quiet()
+    check_recovery()
+    need((generation(source),generation(backup))==(a,b),'RECOVERY_GENERATION_DRIFT')
+    if a==record['new']:exchange(source,backup)
+    sync_dir(source.parent)
+    need(generation(source)==record['old'] and generation(backup)==record['new'],'ROLLBACK_READBACK_HOLD')
+    check_recovery()
+    try:
+        ctl('start',*TIMERS);need(all(active(u) for u in TIMERS),'ROLLBACK_TIMER_HOLD')
+    except Exception:
+        # If start partially succeeded, stop timers again, never kill services.
+        ctl('stop',*TIMERS)
+        raise
+    journal_write(j,{**record,'status':'ROLLED_BACK'})
+    print('V2_INSTALL_HOLD_ROLLBACK',flush=True)
+
+def replace_transaction(source,replacement,raw,result,check_before,check_after,check_recovery=None):
+    """Durable intent before mutation; never exchange running QA generations."""
+    if check_recovery is None:check_recovery=lambda:None
+    j=journal_path(source);r=record_for(source,replacement)
+    need(not os.path.lexists(j),'TRANSACTION_EXISTS')
+    journal_write(j,r,initial=True)
+    try:
+        ctl('stop',*TIMERS);quiet();check_before()
+        need(generation(source)==r['old'] and generation(replacement)==r['new'],'PRE_SWAP_GENERATION_DRIFT')
+        exchange(source,replacement);sync_dir(source.parent)
         need(module_bytes(source)==result and module_bytes(replacement)==raw,'SWAP_READBACK')
         check_after()
         ctl('start',*TIMERS);need(all(active(u) for u in TIMERS),'TIMER_RESTORE')
-        keep=True
-    finally:
-        if not keep:
-            # On any failure stop only the same two timers again before
-            # rolling back; canonical locks remain held by the caller.
-            if swapped:
-                ctl('stop',*TIMERS)
-                need(all(ctl('show',u,'-p','ActiveState','--value') in ('inactive','failed') for u in SERVICES),'ROLLBACK_SERVICE_BUSY_HOLD')
-                exchange(source,replacement);sync_dir(source.parent)
-                need(module_bytes(source)==raw,'ROLLBACK_READBACK_HOLD')
-            if timers_stopped:
-                ctl('start',*TIMERS);need(all(active(u) for u in TIMERS),'ROLLBACK_TIMER_HOLD')
-            print('V2_INSTALL_HOLD_ROLLBACK',flush=True)
+    except Exception:
+        try:recover(source,r,check_recovery)
+        except Exception:
+            # Record already durable. Both generations retained; no forced stop.
+            # A subsequent invocation enters recovery BEFORE normal preflight.
+            print('V2_RECOVERY_PENDING_RETAINED_JOURNAL_RERUN_SAME_INSTALLER',flush=True)
+            raise
+        raise
+    # Commit record last, outside rollback catch: if its durability is uncertain,
+    # never roll back while a COMMITTED record might already exist. Re-entry
+    # verifies actual generation/timers and resolves either recorded outcome.
+    journal_write(j,{**r,'status':'COMMITTED'})
 
 def install():
     need(os.geteuid()==0 and len(sys.argv)==1,'ROOT_FIXED_OPERATION');os.umask(0o077)
     safe_dir(T);safe_dir(T.parent,False);safe_dir(ROOT);safe_dir(PULL);safe_dir(STAGE,False)
-    raw=module_bytes(T)
-    if source_state(raw):
-        host_units();print('ALREADY_V2_EXACT_NO_MUTATION');return
-    result=candidate_payload(raw);host_units()
     for p,pin in GUARDS.items():need(sha(read(Path(p),False))==pin,'ORIGINAL_DEPENDENCY_PIN')
     with ExitStack() as locks:
         for p in (PULL/'.lock',STAGE/'.lock',ROOT/'qa.lock'):lock(locks,p)
-        no_old_feature_state();selected=snapshot();need(selected[:2]==(ART,TREE),'STAGE_SELECTION');before=proc();need(module_bytes(T)==raw,'MODULE_DRIFT')
-        # Keep backup in a root-only same-filesystem directory; no key export.
+        def recovery_scope():
+            host_units(require_active_timers=False);original_request();no_old_feature_state()
+            need(snapshot()[:2]==(ART,TREE),'STAGE_SELECTION');need(sha(read(ROOT/(TREE+'.receipt.json'),limit=8192))==NATIVE,'NATIVE_PIN');proc()
+        j=journal_path(T)
+        if os.path.lexists(j):
+            r=load_record(T);recovery_scope()
+            backup=T.parent/r['backup']
+            if r['status']=='PENDING':
+                recover(T,r,recovery_scope);print('V2_RECOVERED_OLD_GENERATION_NO_NEW_INSTALL',flush=True);return
+            expected=(r['new'],r['old']) if r['status']=='COMMITTED' else (r['old'],r['new'])
+            need((generation(T),generation(backup))==expected,'TRANSACTION_TERMINAL_DRIFT')
+            need(all(active(u) for u in TIMERS),'TRANSACTION_TERMINAL_TIMER_HOLD')
+            print('ALREADY_V2_EXACT_NO_MUTATION' if r['status']=='COMMITTED' else 'V2_ROLLED_BACK_NO_AUTOMATIC_RETRY',flush=True);return
+        raw=module_bytes(T)
+        if source_state(raw):
+            host_units();print('ALREADY_V2_EXACT_NO_MUTATION');return
+        result=candidate_payload(raw);host_units();recovery_scope()
+        selected=snapshot();before=proc();need(module_bytes(T)==raw,'MODULE_DRIFT')
         replacement=Path(tempfile.mkdtemp(prefix='.judun-feature-qa-v2-backup-',dir=T.parent))
         prepare(T,replacement,result);preflight(replacement)
         def check_before():
-            original_request();no_old_feature_state();need(module_bytes(T)==raw and snapshot()==selected and proc()==before,'PRE_SWAP_DRIFT')
+            recovery_scope();need(module_bytes(T)==raw and snapshot()==selected and proc()==before,'PRE_SWAP_DRIFT')
         def check_after():
-            original_request();no_old_feature_state();need(proc()==before and snapshot()==selected,'SITE_OR_STAGE_DRIFT')
-        replace_transaction(T,replacement,raw,result,check_before,check_after)
+            recovery_scope();need(proc()==before and snapshot()==selected,'SITE_OR_STAGE_DRIFT')
+        replace_transaction(T,replacement,raw,result,check_before,check_after,recovery_scope)
         print('V2_MODULES_INSTALLED_READBACK_PASS_NO_NEW_PLAN_NO_BUSINESS',flush=True)
         print('PRIVATE_ORIGINAL_BACKUP_RETAINED',flush=True)
 
