@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Write a sanitized, idempotent GitHub #22 failure receipt for signed-release CI.
+"""Write a sanitized, idempotent GitHub #22 failure receipt for signed-release and maintenance CI.
 
-Only runs for failed/cancelled existing release verification jobs on trusted main.
+Only runs for failed/cancelled release verification or maintenance jobs on trusted main.
 No VPS access, no secrets copied, no authorization changes and no rollback.
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ JOBS = (
     ('release_change_classification', 'JUDUN_CLASSIFY_RESULT'),
     ('offline_guard', 'JUDUN_OFFLINE_RESULT'),
     ('dual_site_minute_recheck', 'JUDUN_DUAL_RESULT'),
+    ('maintenance_commission_readonly', 'JUDUN_MAINTENANCE_RESULT'),
 )
 
 
@@ -55,7 +56,7 @@ def build_failure(run, attempt, sha, results):
         return None
     marker = 'JUDUN_POSTRELEASE_AUTO_FAILURE_RUN_' + str(run) + '_ATTEMPT_' + str(attempt)
     parts = [
-        '### 居盾已簽發布驗證：自動失敗回執（非人工上線宣告）',
+        '### 居盾發布／維護驗證：自動失敗回執（非人工上線宣告）',
         '',
         '<!-- ' + marker + ' -->',
         '**狀態：BLOCKED，需要原受權發布專責檢查；不代表正式站已下線。**',
@@ -70,6 +71,8 @@ def build_failure(run, attempt, sha, results):
         '',
         '**固定下一步：**先檢查原簽章來源及 GitHub release gate、已授權 staging health、原 VPS 代理真實安裝／rollback 回執；區分授權缺失、身分漂移、業務功能與真正站點故障。找到根因才做最小修正與重新驗收，不反覆執行無關命令。',
     ]
+    if results['maintenance_commission_readonly'] in ('failure', 'cancelled'):
+        parts.extend(['', '**唯讀維護 HOLD：**先核對該次原簽署請求、有效期、不可變 Git 回執、原 OIDC 雙讀及證明上傳。缺少完整 proof 不得稱 PASS；取消或逾時不表示主機未執行，禁止直接重簽重送或啟用寫入操作。保留原 ledger，依已完成回執判定能否安全恢復。'])
     return marker, '\n'.join(parts) + '\n'
 
 
