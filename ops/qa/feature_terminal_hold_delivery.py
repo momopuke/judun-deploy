@@ -26,6 +26,21 @@ def raw_doc(d):return (json.dumps(d,sort_keys=True,separators=(',',':'))+'\n').e
 
 def classify(plan,native,commit):
     if 'native_model_trace' not in plan['checks']:return None
+    if plan.get('model_policy')=='functional_core_with_signed_routes':
+        from feature_qa_contract import validate_core_trace
+        try:
+            validate_core_trace(native,plan)
+        except ValueError as exc:
+            code=str(exc)
+            need(code in {'CORE_TRACE','CONFIGURED_MODEL_NOT_PROVEN','CORE_MODEL_NOT_ALLOWED','CORE_FALLBACK_NOT_PROVEN','FRESH_CORE_MODEL_NOT_PROVEN'},'FUNCTIONAL_HOLD_CODE')
+        else:
+            return None
+        tree=plan['identity']['source_tree_sha256']
+        need(COMMIT.fullmatch(commit) and all(HEX.fullmatch(plan[k]) for k in ('plan_sha256','native_receipt_sha256')) and HEX.fullmatch(tree),'IDENTITY')
+        return {'schema':'judun.feature-terminal-hold.v2','status':'HOLD','code':code,
+                'candidate_commit':commit,'tree':tree,
+                'plan_sha256':plan['plan_sha256'],'native_receipt_sha256':plan['native_receipt_sha256'],
+                'release_approval':False}
     target=plan['target_model']
     paid=native.get('paid_theme_models')
     need(type(paid) is dict and set(paid)<=THEMES and all(type(v) is dict for v in paid.values()),'TRACE_SCHEMA')
