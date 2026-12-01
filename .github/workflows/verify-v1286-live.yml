@@ -21,6 +21,7 @@ on:
       - "releases/**"
       - "ops/oidc-verify-request.json"
       - "ops/staging-request.json"
+      - "ops/maintenance-request.json"
   workflow_dispatch:
 
 concurrency:
@@ -37,6 +38,7 @@ jobs:
     outputs:
       signed_release_changed: ${{ steps.scope.outputs.signed_release_changed }}
       staging_request_changed: ${{ steps.scope.outputs.staging_request_changed }}
+      maintenance_only: ${{ steps.scope.outputs.maintenance_only }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -53,6 +55,7 @@ jobs:
           import os, re, subprocess, json
           from pathlib import Path
           staging_changed = False
+          maintenance_only = False
           if os.environ['EVENT_KIND'] == 'workflow_dispatch':
               changed = True
           else:
@@ -69,6 +72,10 @@ jobs:
                       text=True, timeout=20,
                   ).splitlines()
                   changed = bool(filenames)
+                  all_changed = subprocess.check_output(
+                      ["git", "diff", "--no-renames", "--name-only", "-z", before, head, "--"], timeout=20
+                  )
+                  maintenance_only = not changed and all_changed == b"ops/maintenance-request.json\0"
                   staging_changed = bool(subprocess.check_output(
                       ['git', 'diff', '--name-only', before, head, '--',
                        'ops/staging-request.json'], text=True, timeout=20).strip())
@@ -88,9 +95,12 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
               print('signed_release_changed=' + str(changed).lower(), file=f)
               print('staging_request_changed=' + str(staging_changed).lower(), file=f)
+              print('maintenance_only=' + str(maintenance_only and not staging_changed).lower(), file=f)
           print('SIGNED_RELEASE_PUBLICATION', changed)
           PY
   verify:
+    needs: [classify-push]
+    if: needs.classify-push.outputs.maintenance_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
@@ -169,6 +179,7 @@ jobs:
 
   postrelease-guard-offline:
     needs: [classify-push]
+    if: needs.classify-push.outputs.maintenance_only != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     permissions:
@@ -259,6 +270,35 @@ jobs:
         with:
           name: judun-staging-qa-ready-${{ steps.stage_request.outputs.commit }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/judun-staging-qa-ready.json
+          if-no-files-found: error
+          retention-days: 30
+
+  maintenance-commission-readonly:
+    # Only an exact pointer-only protected-main push may trigger this job.
+    # Uses the existing authorized OIDC workflow; no signer or host-write token.
+    needs: [classify-push]
+    if: needs.classify-push.outputs.maintenance_only == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Bind the original signed maintenance request and live OIDC receipt
+        run: |
+          set -Eeuo pipefail
+          proof="$RUNNER_TEMP/judun-maintenance-commission-proof.json"
+          test ! -e "$proof"
+          python3 -I -B p3/maintenance_commission_verify.py
+          test -s "$proof"
+      - name: Preserve commissioning proof, not release approval
+        uses: actions/upload-artifact@v4
+        with:
+          name: judun-maintenance-commission-proof
+          path: ${{ runner.temp }}/judun-maintenance-commission-proof.json
           if-no-files-found: error
           retention-days: 30
 
