@@ -226,6 +226,41 @@ class CheckOnlyHoldTests(unittest.TestCase):
                     mods['staging_request_readback'].attest.assert_not_called()
                 finally:os.chdir(old)
 
+
+class FunctionalV2HoldTests(unittest.TestCase):
+    fixture = TerminalHoldTests.fixture
+    check = TerminalHoldTests.check
+    def v2(self, **changes):
+        import hashlib
+        d=json.loads(self.fixture()[0])
+        del d['trace_counts']
+        d.update(schema='judun.feature-terminal-hold.v2', code='CORE_MODEL_NOT_ALLOWED')
+        d.update(changes)
+        raw=json.dumps(d,sort_keys=True).encode()
+        return raw,'refs/heads/judun-feature-hold/'+d['tree']+'-'+hashlib.sha256(raw).hexdigest()
+    def test_functional_diagnostic_is_negative_only(self):
+        raw,ref=self.v2()
+        self.assertEqual(w.terminal_hold(raw,ref,C,T['expected_source_tree_sha256'],P,N['native_qa_receipt_sha256'],functional=True),'CORE_MODEL_NOT_ALLOWED')
+        self.assertIsNone(self.check(raw,ref))
+        self.assertIsNone(w.terminal_hold(*self.fixture(),C,T['expected_source_tree_sha256'],P,N['native_qa_receipt_sha256'],functional=True))
+    def test_functional_diagnostic_rejects_stale_or_approval(self):
+        for changes in ({'status':'PASS'},{'release_approval':True},{'code':'PAID_THEME_TARGET_NOT_PROVEN'},{'plan_sha256':'0'*64},{'candidate_commit':'0'*40}):
+            raw,ref=self.v2(**changes)
+            self.assertIsNone(w.terminal_hold(raw,ref,C,T['expected_source_tree_sha256'],P,N['native_qa_receipt_sha256'],functional=True))
+    def test_functional_diagnostic_stale_ready_summary_is_not_current(self):
+        raw,ref=self.v2()
+        fetch=Mock(return_value=raw)
+        refs=Mock(return_value='1'*40+'\t'+ref+'\n')
+        self.assertEqual(w.read_terminal_hold(C,T,P,{**B,'feature_plan_sha256':'0'*64},list_refs=refs,fetch=fetch,functional=True),'CORE_MODEL_NOT_ALLOWED')
+        self.assertIsNone(w.read_terminal_hold(C,T,P,B,list_refs=refs,fetch=fetch,functional=True))
+        fetch.assert_called_once()
+    def test_functional_diagnostic_conflict_is_hold(self):
+        a,ar=self.v2()
+        b,br=self.v2(code='CORE_FALLBACK_NOT_PROVEN')
+        refs=lambda p:'1'*40+'\t'+ar+'\n'+'2'*40+'\t'+br+'\n'
+        fetch=lambda path,limit:a if path.startswith('1') else b
+        self.assertEqual(w.read_terminal_hold(C,T,P,{**B,**PF},list_refs=refs,fetch=fetch,functional=True),'FUNCTIONAL_DIAGNOSTIC_CONFLICT')
+
 class NativeTerminalHoldTests(unittest.TestCase):
     def fixture(self, **changes):
         import hashlib
