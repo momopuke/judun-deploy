@@ -14,7 +14,8 @@ RUN = '45000000000'
 RESULTS = dict(original_signed_production='success',
                release_change_classification='success',
                offline_guard='success',
-               dual_site_minute_recheck='failure')
+               dual_site_minute_recheck='failure',
+               maintenance_commission_readonly='skipped')
 
 
 class FailureReportTest(unittest.TestCase):
@@ -31,6 +32,40 @@ class FailureReportTest(unittest.TestCase):
             RUN, '1', SHA, dict(RESULTS, dual_site_minute_recheck='skipped')))
         self.assertIsNone(module.build_failure(
             RUN, '1', SHA, dict(RESULTS, dual_site_minute_recheck='success')))
+
+    def test_maintenance_failure_and_cancel_are_reported_without_release_failure(self):
+        for status in ('failure', 'cancelled'):
+            r = dict(RESULTS, original_signed_production='skipped',
+                     offline_guard='skipped', dual_site_minute_recheck='skipped',
+                     maintenance_commission_readonly=status)
+            with self.subTest(status=status):
+                marker, body = module.build_failure(RUN, '1', SHA, r)
+                self.assertIn('maintenance_commission_readonly=' + status, body)
+                self.assertIn('禁止直接重簽重送', body)
+                self.assertNotIn('GITHUB_TOKEN', body)
+                self.assertIn('BLOCKED', body)
+
+    def test_successful_maintenance_is_not_an_incident(self):
+        r = dict(RESULTS, original_signed_production='skipped',
+                 offline_guard='skipped', dual_site_minute_recheck='skipped',
+                 maintenance_commission_readonly='success')
+        self.assertIsNone(module.build_failure(RUN, '1', SHA, r))
+
+    def test_maintenance_job_status_must_be_explicit(self):
+        r = dict(RESULTS)
+        del r['maintenance_commission_readonly']
+        with self.assertRaisesRegex(module.ReportError, 'INVALID_JOB_LIST'):
+            module.build_failure(RUN, '1', SHA, r)
+
+    def test_workflow_wires_maintenance_alert(self):
+        workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
+        report = workflow.split('  report-failed-release:', 1)[1]
+        self.assertIn('maintenance-commission-readonly]', report)
+        for status in ('failure', 'cancelled'):
+            self.assertIn("needs.maintenance-commission-readonly.result == '" + status + "'", report)
+        self.assertIn('JUDUN_MAINTENANCE_RESULT: ${{ needs.maintenance-commission-readonly.result }}', report)
+        self.assertIn('issues: write', report)
+        self.assertNotIn('id-token: write', report)
 
     def test_status_or_run_injection_fails(self):
         bad = [
