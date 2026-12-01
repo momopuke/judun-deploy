@@ -67,6 +67,21 @@ class FailureReportTest(unittest.TestCase):
         self.assertIn('issues: write', report)
         self.assertNotIn('id-token: write', report)
 
+    def test_feature_plan_updates_resume_readonly_qa(self):
+        workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
+        trigger = workflow.split('  workflow_dispatch:', 1)[0]
+        self.assertIn('branches: [main]', trigger)
+        self.assertIn('      - "ops/feature-qa-plans/**"\n', trigger)
+        classify = workflow.split('  classify-push:', 1)[1].split('  verify:', 1)[0]
+        release_paths = classify.split("['git', 'diff', '--name-only', before, head, '--',", 1)[1].split('],', 1)[0]
+        self.assertNotIn('feature-qa-plans', release_paths)
+        resume = workflow.split('      - name: Resume read-only QA continuation', 1)[1].split('      # A superseding tooling-only run', 1)[0]
+        self.assertIn("staging_request_changed == 'false'", resume)
+        self.assertIn("signed_release_changed == 'false'", resume)
+        self.assertIn('p3/staging_qa_wait.py "$STAGE_COMMIT" --resume', resume)
+        postrelease = workflow.split('  postrelease-dual-site-recheck:', 1)[1].split('  report-failed-release:', 1)[0]
+        self.assertIn("if: needs.classify-push.outputs.signed_release_changed == 'true'", postrelease)
+
     def test_status_or_run_injection_fails(self):
         bad = [
             ('badid', '1', SHA, RESULTS),
