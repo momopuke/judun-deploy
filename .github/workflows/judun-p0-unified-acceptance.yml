@@ -363,7 +363,7 @@ jobs:
           python3 -m unittest discover -s ops -p 'test_enable_stage_oidc_https_caddy_once.py' -v
           python3 -m py_compile ops/enable_stage_oidc_https_caddy_once.py
           bash -n ops/bootstrap_stage_oidc_gateway.sh
-      - name: Six targeted read-only maintenance proof checks (no OIDC token)
+      - name: Targeted read-only maintenance proof checks (no OIDC token)
         if: needs.release-boundary.outputs.maintenance_verifier_changed == 'true'
         run: python3 -m unittest discover -s p3 -p 'test_maintenance_commission_verify.py' -v
       - name: Confirm this workflow does not publish to VPS
