@@ -138,6 +138,7 @@ jobs:
               "ops/maintenance-request.json",
               "p3/maintenance_commission_verify.py",
               "p3/test_maintenance_commission_verify.py",
+              "p3/maintenance_feature_diagnostic_bundle.b64",
               "ops/AUTOMATION_BRIDGE.md",
               ".github/workflows/automation-bridge-tests.yml",
               "p3/direct_deploy_publish.py",
@@ -181,7 +182,7 @@ jobs:
           if "ops/maintenance-request.json" in changed and set(changed) != {"ops/maintenance-request.json"}:
               raise SystemExit("MAINTENANCE_POINTER_MUST_BE_ONLY_CHANGE")
           tooling_only = bool(changed) and set(changed) <= tooling
-          maintenance_verifier_changed = bool(set(changed) & {"p3/maintenance_commission_verify.py", "p3/test_maintenance_commission_verify.py", ".github/workflows/verify-v1286-live.yml"})
+          maintenance_verifier_changed = bool(set(changed) & {"p3/maintenance_commission_verify.py", "p3/test_maintenance_commission_verify.py", "p3/maintenance_feature_diagnostic_bundle.b64", ".github/workflows/verify-v1286-live.yml"})
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("tooling_only=" + str(tooling_only).lower(), file=output)
               print("maintenance_verifier_changed=" + str(maintenance_verifier_changed).lower(), file=output)
