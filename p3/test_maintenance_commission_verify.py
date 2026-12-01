@@ -45,6 +45,16 @@ class Commission(unittest.TestCase):
             token_factory=lambda:'fixture',fetch=lambda *_:next(builds),
             read=lambda *_:self.body if body is None else body)
 
+    def test_null_pointer_cannot_pass_commissioning(self):
+        with self.assertRaisesRegex(ValueError,'NO_MAINTENANCE_REQUEST_HOLD'):
+            q.commissioning_commit({'maintenance_commit':None})
+        self.assertEqual(q.commissioning_commit({'maintenance_commit':self.commit}),self.commit)
+
+    def test_invalid_pointer_cannot_pass_commissioning(self):
+        for p in ({}, {'maintenance_commit':'bad'}, {'maintenance_commit':self.commit,'extra':True}):
+            with self.subTest(p=p), self.assertRaises(ValueError):
+                q.commissioning_commit(p)
+
     def test_exact_binding(self):
         self.assertEqual(self.proof()['result'],'OIDC_HOST_LEDGER_GIT_BOUND_NOT_RELEASE_APPROVAL')
 
