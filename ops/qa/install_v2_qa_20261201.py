@@ -99,11 +99,14 @@ def candidate_payload(raw):
         if n.endswith('.py'):ast.parse(data,filename=n)
     return result
 
-def exchange(a,b):
-    # One atomic same-filesystem exchange, no partial version visible.
+def rename_flags(a,b,flags):
     fn=ctypes.CDLL(None,use_errno=True).renameat2
     fn.argtypes=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint];fn.restype=ctypes.c_int
-    if fn(-100,os.fsencode(a),-100,os.fsencode(b),2)!=0:raise OSError(ctypes.get_errno(),'DIRECTORY_EXCHANGE')
+    if fn(-100,os.fsencode(a),-100,os.fsencode(b),flags)!=0:raise OSError(ctypes.get_errno(),'ATOMIC_RENAME')
+
+def exchange(a,b):
+    # One atomic same-filesystem exchange, no partial version visible.
+    rename_flags(a,b,2)
 
 def sync_dir(p):
     fd=os.open(p,os.O_DIRECTORY|os.O_RDONLY)
@@ -186,7 +189,7 @@ def journal_write(path,record,*,initial=False):
         with os.fdopen(fd,'wb') as f:
             f.write(raw);f.flush();os.fchmod(f.fileno(),0o600);os.fsync(f.fileno())
         if initial:
-            os.link(tmp,path,follow_symlinks=False);tmp.unlink()
+            rename_flags(tmp,path,1)  # RENAME_NOREPLACE: no two-link crash window
         else:
             read(path,limit=32768);os.replace(tmp,path)
         sync_dir(path.parent)
