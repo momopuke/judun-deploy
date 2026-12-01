@@ -88,6 +88,14 @@ def await_delivery(commit,raw,request,gate,summary,*,lookup=immutable_delivery_r
     raise ValueError('MAINTENANCE_DELIVERY_TIMEOUT_HOLD')
 
 
+def commissioning_commit(p):
+    need(type(p) is dict and set(p)=={'maintenance_commit'},'POINTER')
+    commit=p['maintenance_commit']
+    need(commit is not None,'NO_MAINTENANCE_REQUEST_HOLD')
+    need(type(commit) is str and SHA40.fullmatch(commit),'COMMIT')
+    return commit
+
+
 def main():
     # Only the trusted main workflow may call this program. The host independently
     # enforces the original signature and refuses all mutation in commissioning.
@@ -100,11 +108,7 @@ def main():
         import maintenance_transport as transport
         import maintenance_oidc_receipt as summary
         p=gate.strict(Path('ops/maintenance-request.json').read_bytes())
-        need(type(p) is dict and set(p)=={'maintenance_commit'},'POINTER')
-        commit=p['maintenance_commit']
-        if commit is None:
-            print('NO_MAINTENANCE_REQUEST',flush=True);return
-        need(type(commit) is str and SHA40.fullmatch(commit),'COMMIT')
+        commit=commissioning_commit(p)
         observed=transport.load_request(transport.fetch_fixed)
         need(observed is not None and observed[0]==commit,'POINTER_SUPERSEDED')
         _,raw,sig=observed
