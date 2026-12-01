@@ -8,6 +8,7 @@ ORIGINAL_PIN='17c8b563d224568447c3af1db57c8bb9ce51dbeac6c21371e909bc3a5635a8db'
 RECIPIENT_PIN='f328e4787ba44d6c8a38cfec942f0b5b8f3d8f22312fbb22cbb6ea4a5597f27d'
 CHECKS={'vendor_markup','native_model_trace','preview_110'}
 REVIEW_CHECKS={'live_browser','fresh_core_api','paid_api','preview_budget','performance_comparison','fallback','rollback','pdf_visual'}
+FUNCTIONAL_REVIEW_CHECKS=(REVIEW_CHECKS-{'paid_api'})|{'paid_entitlement'}
 MAX=262144
 
 def need(ok,code):
@@ -34,6 +35,17 @@ def verify_receipt(raw,plan,native_hash):
     need(hash_ok(native_hash) and hash_ok(r['plan_sha256']),'RECEIPT_HASH')
     need(r['browser']=='NOT_RUN' and r['rollback']=='NOT_RUN','RECEIPT_SCOPE')
     need(type(r['checks']) is dict and set(r['checks'])==set(plan['checks']) and 0<len(r['checks']) and set(r['checks'])<=CHECKS,'RECEIPT_CHECKS')
+    if plan.get('model_policy')=='functional_core_with_signed_routes':
+        from feature_qa_contract import validate_core_trace,validate_preview_trace
+        # Enforce V2 evidence independently of the host runner. No old receipt
+        # can be relabelled: its signed plan hash is checked above.
+        c=r['checks'];validate_core_trace(c['native_model_trace'],plan)
+        need(c['vendor_markup']=={'status':'PASS','scope':'SERVER_HTML_ONLY'},'MARKUP_EVIDENCE_REQUIRED')
+        v=c['preview_110'];need(type(v) is dict and v.get('status')=='PASS' and all(v.get(k)==plan[k] for k in ('identity','plan_sha256','native_receipt_sha256')),'PREVIEW_BINDING')
+        validate_preview_trace(v.get('feature_trace'),plan)
+        elapsed=v.get('wall_seconds');need(type(elapsed) in (int,float) and math.isfinite(elapsed) and 0<=elapsed<=plan['max_preview_seconds'],'PREVIEW_BUDGET')
+        samples=v.get('samples');need(type(samples) is list and len(samples)>0 and all(type(x) is dict and type(x.get('done')) is int and type(x.get('total')) is int and x['total']==116 and 0<=x['done']<=116 for x in samples),'PREVIEW_PROGRESS')
+        need(samples[-1]['done']==116 and all(a['done']<=b['done'] for a,b in zip(samples,samples[1:])),'PREVIEW_PROGRESS')
     return {'identity':r['identity'],'plan_sha256':r['plan_sha256'],'native_receipt_sha256':native_hash,'feature_receipt_sha256':sha(raw),'feature_qa_status':'EVIDENCE_READY_NOT_RELEASE_APPROVAL'}
 
 def summarize_live(proof,build):
@@ -77,7 +89,7 @@ def receive(blob,meta,plan,proof,first,second,cert,key,pin=RECIPIENT_PIN):
     raw=openssl(['cms','-decrypt','-binary','-inform','DER','-recip',str(cert),'-inkey',str(key)],blob)
     need(verify_receipt(raw,plan,proof['native_receipt_sha256'])==proof,'DECRYPTED_RECEIPT_MISMATCH');return raw
 
-def verify_review(raw,sig,pub,proof,acceptance_sha,first,second,pin=ORIGINAL_PIN):
+def verify_review(raw,sig,pub,proof,acceptance_sha,first,second,pin=ORIGINAL_PIN,*,functional=False):
     """Only a separate original-signer approval with exact evidence can permit release.
     The feature runner cannot create this record. Never signs or changes a release.
     """
@@ -89,7 +101,7 @@ def verify_review(raw,sig,pub,proof,acceptance_sha,first,second,pin=ORIGINAL_PIN
         p=subprocess.run(['openssl','pkeyutl','-verify','-pubin','-inkey',str(d/'pub'),'-rawin','-in',str(d/'review'),'-sigfile',str(d/'sig')],capture_output=True,timeout=10)
         need(p.returncode==0,'REVIEW_SIGNATURE')
     x=json_strict(raw);need(type(x) is dict and set(x)=={'schema','identity','native_receipt_sha256','feature_receipt_sha256','plan_sha256','candidate_acceptance_sha256','review_checks','status'},'REVIEW_FIELDS')
-    need(x['schema']=='judun.feature-release-review.v1' and x['status']=='PASS','REVIEW_STATUS')
+    need(x['schema']==('judun.feature-release-review.v2' if functional else 'judun.feature-release-review.v1') and x['status']=='PASS','REVIEW_STATUS')
     need(all(x[k]==proof[k] for k in ('identity','native_receipt_sha256','feature_receipt_sha256','plan_sha256')) and hash_ok(acceptance_sha) and x['candidate_acceptance_sha256']==acceptance_sha,'REVIEW_BINDING')
-    need(type(x['review_checks']) is dict and set(x['review_checks'])==REVIEW_CHECKS and all(hash_ok(v) for v in x['review_checks'].values()),'REVIEW_EVIDENCE_REQUIRED')
+    need(type(x['review_checks']) is dict and set(x['review_checks'])==(FUNCTIONAL_REVIEW_CHECKS if functional else REVIEW_CHECKS) and all(hash_ok(v) for v in x['review_checks'].values()),'REVIEW_EVIDENCE_REQUIRED')
     return True
