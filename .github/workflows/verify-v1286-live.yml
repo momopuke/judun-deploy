@@ -21,6 +21,7 @@ on:
       - "releases/**"
       - "ops/oidc-verify-request.json"
       - "ops/staging-request.json"
+      - "ops/feature-qa-plans/**"
       - "ops/maintenance-request.json"
   workflow_dispatch:
 
