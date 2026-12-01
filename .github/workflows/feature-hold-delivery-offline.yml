@@ -1,7 +1,7 @@
 name: feature terminal HOLD delivery offline
 on:
   push:
-    branches: [ops/feature-hold-delivery-20261128]
+    branches: [ops/feature-hold-delivery-20261128, ops/functional-v2-host-diagnostics-20261201]
 permissions:
   contents: read
 jobs:
