@@ -9,10 +9,10 @@ from contextlib import ExitStack
 FEATURE=Path('/opt/judun-feature-qa')
 PINS={
     'feature_delivery_worker.py':'3fa74e7963983934a31ce3daa1c4fe55b5a7fb26a6a0e5497d114f6bacfa05c2',
-    'feature_qa_handlers.py':'ad0009bf78944226525b9656ecee610e212cfa2fd6449a4add877fec102303c9',
+    'feature_qa_handlers.py':'4ed792c9cca5d913936eb6021f708a6a1b62663e0cff3ea8ed44de0c5d0f6ec3',
     'feature_qa_runner.py':'fc4ca8afe58c454286281f7e81e2613eb1e552f505d05b2e63c5fa4a0ae6e7df',
-    'feature_qa_contract.py':'0148e7899e8889e489257a941817a8bbf572cd8fdaad20e32188043b5f11f199',
-    'feature_evidence.py':'4d6bf57617df87db35079ee63e08d186664377d734ce810c2c8f5bb32c7c855b',
+    'feature_qa_contract.py':'9ed666005f4e7d965a7e6db52ccd5177558b3b816f34dd9f605011e4c5a8a4ef',
+    'feature_evidence.py':'ed4f4591c81016096748654db8e739c9d6c419909f12930e7c0955ac590801b3',
     'feature_summary.py':'4dec67ef6bc70245216def2a2e9cc34f636b6f344da740a9ed481acbfd7b2fc2',
 }
 HEX=re.compile('[a-f0-9]{64}')
