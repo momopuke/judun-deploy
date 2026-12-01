@@ -341,8 +341,8 @@ jobs:
   report-failed-release:
     # GitHub Actions' short-lived token is scoped to issue comments only here.
     # Do not grant this job access to VPS, signer, or any Sites credential.
-    needs: [classify-push, verify, postrelease-guard-offline, postrelease-dual-site-recheck]
-    if: ${{ always() && (needs.verify.result == 'failure' || needs.verify.result == 'cancelled' || needs.classify-push.result == 'failure' || needs.postrelease-guard-offline.result == 'failure' || needs.postrelease-dual-site-recheck.result == 'failure' || needs.postrelease-dual-site-recheck.result == 'cancelled') }}
+    needs: [classify-push, verify, postrelease-guard-offline, postrelease-dual-site-recheck, maintenance-commission-readonly]
+    if: ${{ always() && (needs.verify.result == 'failure' || needs.verify.result == 'cancelled' || needs.classify-push.result == 'failure' || needs.postrelease-guard-offline.result == 'failure' || needs.postrelease-dual-site-recheck.result == 'failure' || needs.postrelease-dual-site-recheck.result == 'cancelled' || needs.maintenance-commission-readonly.result == 'failure' || needs.maintenance-commission-readonly.result == 'cancelled') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
@@ -359,4 +359,5 @@ jobs:
           JUDUN_CLASSIFY_RESULT: ${{ needs.classify-push.result }}
           JUDUN_OFFLINE_RESULT: ${{ needs.postrelease-guard-offline.result }}
           JUDUN_DUAL_RESULT: ${{ needs.postrelease-dual-site-recheck.result }}
+          JUDUN_MAINTENANCE_RESULT: ${{ needs.maintenance-commission-readonly.result }}
         run: python3 -I -B p3/release_failure_report.py
