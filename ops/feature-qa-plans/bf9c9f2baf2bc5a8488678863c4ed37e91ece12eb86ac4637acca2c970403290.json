@@ -1,5 +1,5 @@
 {
-  "schema": "judun.feature-qa-plan.v1",
+  "schema": "judun.feature-qa-plan.v2",
   "identity": {
     "version": "1.2.201",
     "artifact_id": "JUDUN-1.2.201-CORE-PREVIEW-RECOVERY-R6-20261130",
@@ -13,5 +13,10 @@
     "preview_110"
   ],
   "target_model": "gemini-4-hydrogen",
-  "max_preview_seconds": 110
+  "max_preview_seconds": 110,
+  "model_policy": "functional_core_with_signed_routes",
+  "allowed_core_models": [
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite"
+  ]
 }
