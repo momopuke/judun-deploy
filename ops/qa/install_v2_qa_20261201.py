@@ -120,6 +120,26 @@ def proc():
         need(active(u),'SITE_OR_GATEWAY_INACTIVE');out.append(ctl('show',u,'-p','MainPID','-p','InvocationID'))
     return out
 
+def verify_activation_graph():
+    # Exact original services have no [Install], reverse start dependency or
+    # OnSuccess/OnFailure source. Only their existing timers may trigger them.
+    # A trusted operator must not manually start/restart units or reconfigure
+    # systemd concurrently. This is not a defence against another root actor.
+    fields=('TriggeredBy','RequiredBy','RequisiteOf','WantedBy','BoundBy',
+            'UpheldBy','OnSuccessOf','OnFailureOf','PartOf')
+    expected={s:{'TriggeredBy':[t]} for s,t in zip(SERVICES,TIMERS)}
+    expected.update({t:{'WantedBy':['timers.target']} for t in TIMERS})
+    need(active('timers.target'),'TIMERS_TARGET_INACTIVE')
+    for unit,wanted in expected.items():
+        raw=ctl('show',unit,'--all',*(f'--property={k}' for k in fields),timeout=5)
+        props={}
+        for line in raw.splitlines():
+            key,sep,value=line.partition('=')
+            need(sep and key in fields and key not in props,'ACTIVATION_GRAPH_FORMAT')
+            props[key]=value.split()
+        need(set(props)==set(fields),'ACTIVATION_GRAPH_INCOMPLETE')
+        need(all(props[k]==wanted.get(k,[]) for k in fields),'UNEXPECTED_SERVICE_ACTIVATION_SOURCE')
+
 def host_units(*,require_active_timers=True):
     for u,pin in UNIT_PINS.items():
         p=Path('/etc/systemd/system')/u;need(sha(read(p,False))==pin,'UNIT_PIN');need(ctl('show',u,'-p','FragmentPath','--value')==str(p),'UNIT_FRAGMENT')
@@ -128,6 +148,7 @@ def host_units(*,require_active_timers=True):
         if expected:need(read(Path(expected),False)==b'[Service]\nExecStartPost=-/usr/bin/python3 -I -B /opt/judun-feature-qa/feature_terminal_hold_delivery.py\n','DROPIN_PIN')
         if u.endswith('.service'):
             need(ctl('show',u,'-p','ProtectSystem','--value')=='strict' and ctl('show',u,'-p','NoNewPrivileges','--value')=='yes','UNIT_SANDBOX')
+    verify_activation_graph()
     if require_active_timers:need(all(active(u) for u in TIMERS),'FEATURE_TIMER_INACTIVE')
     need(active('judun-staging-pull.timer') and active('judun-autodeploy.timer'),'ORIGINAL_TIMER_INACTIVE')
 def lock(stack,p):
@@ -207,36 +228,70 @@ def generation(p):
     return out
 
 def quiet(timeout=45):
-    # No service stops/kills. Timer stop does not cancel an admitted service.
-    # Caller retains canonical locks. A queued or running service is a HOLD.
+    # All three original canonical flock locks are held by install(). The
+    # original runner and delivery capture acquire these same locks nonblocking
+    # BEFORE admitting business or collecting new evidence. Delivery transport
+    # can outlive its capture lock, so wait for both services, not locks alone.
+    # The caller has synchronously stopped both timers and verified the effective
+    # timer-only activation graph. No concurrent privileged start/reconfiguration.
     end=time.monotonic()+timeout
     def probe(*args):
         remaining=end-time.monotonic();need(remaining>0,'RECOVERY_QUIESCENCE_HOLD')
         return ctl(*args,timeout=min(5,remaining))
+    def pending():
+        rows=probe('list-jobs','--no-legend','--no-pager').splitlines()
+        return any(len(row.split())>=2 and row.split()[1] in (*TIMERS,*SERVICES) for row in rows)
+    def idle():
+        return all(x in ('inactive','failed') for x in [probe('show',u,'-p','ActiveState','--value') for u in (*TIMERS,*SERVICES)])
     while True:
-        states=[probe('show',u,'-p','ActiveState','--value') for u in (*TIMERS,*SERVICES)]
-        jobs=probe('list-jobs','--no-legend','--no-pager').splitlines()
-        queued=any(len(row.split())>=2 and row.split()[1] in (*TIMERS,*SERVICES) for row in jobs)
-        if all(x in ('inactive','failed') for x in states) and not queued:return
+        # Enumerate queued starts BEFORE sampling state. A queued→active job
+        # which disappears during the query is then caught by the state read.
+        # Recheck after the second job query as defence in depth; not atomic by
+        # itself. The stopped, exclusive activation sources are essential.
+        if not pending() and idle() and not pending() and idle():return
         if time.monotonic()>=end:raise ValueError('RECOVERY_QUIESCENCE_HOLD')
         time.sleep(min(1,max(0,end-time.monotonic())))
 
 def record_for(source,replacement):
     need(replacement.parent==source.parent and replacement.name.startswith('.judun-feature-qa-v2-backup-'),'BACKUP_PATH')
-    return {'schema':'judun.qa-module-transaction.v2','status':'PENDING','source':source.name,'backup':replacement.name,'old':generation(source),'new':generation(replacement),'timers':list(TIMERS),'candidate':CAND,'tree':TREE,'plan':PLAN,'native':NATIVE}
+    return {'schema':'judun.qa-module-transaction.v3','status':'PENDING','source':source.name,'backup':replacement.name,'old':generation(source),'new':generation(replacement),'timers':list(TIMERS),'candidate':CAND,'tree':TREE,'plan':PLAN,'native':NATIVE}
 
 def load_record(source):
     j=journal_path(source);r=json.loads(read(j,limit=32768))
-    need(type(r) is dict and set(r)=={'schema','status','source','backup','old','new','timers','candidate','tree','plan','native'} and r['schema']=='judun.qa-module-transaction.v2' and r['status'] in ('PENDING','COMMITTED','ROLLED_BACK'),'TRANSACTION_RECORD')
+    need(type(r) is dict and set(r)=={'schema','status','source','backup','old','new','timers','candidate','tree','plan','native'} and r['schema']=='judun.qa-module-transaction.v3' and r['status'] in ('PENDING','COMMITTED','ROLLED_BACK'),'TRANSACTION_RECORD')
     need(r['source']==source.name and type(r['backup']) is str and re.fullmatch(r'\.judun-feature-qa-v2-backup-[A-Za-z0-9_-]+',r['backup']) and r['timers']==list(TIMERS) and (r['candidate'],r['tree'],r['plan'],r['native'])==(CAND,TREE,PLAN,NATIVE),'TRANSACTION_BINDING')
     need(type(r['old']) is dict and type(r['new']) is dict and r['old']!=r['new'],'TRANSACTION_GENERATIONS')
     for key,pins in (('old',OLD),('new',{**OLD,**NEW})):
         g=r[key];need(all(type(g.get(n)) is dict and g[n].get('sha256')==pin for n,pin in pins.items()),'TRANSACTION_MODULE_PIN')
     return r
 
-def recover(source,record,check_recovery):
+def restore_timers(source,record,check_scope):
+    # A terminal journal MUST be durable before any timer start. A partial
+    # start can never cause an exchange-back. Retrying starts only missing
+    # original timers and preserves any legitimate checkpoint.
+    j=journal_path(source);actual=load_record(source)
+    need(actual==record and record['status'] in ('COMMITTED','ROLLED_BACK'),'TIMER_RECORD_NOT_TERMINAL')
+    backup=source.parent/record['backup']
+    expected=(record['new'],record['old']) if record['status']=='COMMITTED' else (record['old'],record['new'])
+    check_scope();need((generation(source),generation(backup))==expected,'TRANSACTION_TERMINAL_DRIFT')
+    sync_dir(j.parent)  # establish persistence even after uncertain final fsync
+    missing=tuple(u for u in TIMERS if not active(u))
+    try:
+        if missing:ctl('start',*missing)
+        need(all(active(u) for u in TIMERS),'TIMER_RESTORE')
+    except Exception:
+        # Already-committed modules stay in place. No stop/kill/exchange; an
+        # admitted service is allowed to finish. Exact rerun restores missing
+        # timers without resetting state or replaying business.
+        print('V2_TERMINAL_TIMER_RESTORE_HOLD_RERUN_SAME_INSTALLER',flush=True)
+        raise
+
+
+def recover(source,record,check_recovery,check_scope=None):
     j=journal_path(source);backup=source.parent/record['backup']
-    # Never exchange or start timers until generation and original scope agree.
+    need(record['status']=='PENDING','RECOVERY_NOT_PENDING')
+    # Checkpoint means possible admitted POST: preserve it and both generations.
+    # No exchange, timer mutation, or replay in that case.
     check_recovery()
     a,b=generation(source),generation(backup)
     need((a,b) in ((record['old'],record['new']),(record['new'],record['old'])),'RECOVERY_GENERATION_DRIFT')
@@ -248,18 +303,16 @@ def recover(source,record,check_recovery):
     sync_dir(source.parent)
     need(generation(source)==record['old'] and generation(backup)==record['new'],'ROLLBACK_READBACK_HOLD')
     check_recovery()
-    try:
-        ctl('start',*TIMERS);need(all(active(u) for u in TIMERS),'ROLLBACK_TIMER_HOLD')
-    except Exception:
-        # If start partially succeeded, stop timers again, never kill services.
-        ctl('stop',*TIMERS)
-        raise
-    journal_write(j,{**record,'status':'ROLLED_BACK'})
+    terminal={**record,'status':'ROLLED_BACK'}
+    journal_write(j,terminal)  # commit rollback before any reactivation
+    restore_timers(source,terminal,check_scope or check_recovery)
     print('V2_INSTALL_HOLD_ROLLBACK',flush=True)
 
-def replace_transaction(source,replacement,raw,result,check_before,check_after,check_recovery=None):
-    """Durable intent before mutation; never exchange running QA generations."""
+
+def replace_transaction(source,replacement,raw,result,check_before,check_after,check_recovery=None,check_scope=None):
+    """Durable intent and terminal generation before reactivating timers."""
     if check_recovery is None:check_recovery=lambda:None
+    if check_scope is None:check_scope=check_recovery
     j=journal_path(source);r=record_for(source,replacement)
     need(not os.path.lexists(j),'TRANSACTION_EXISTS')
     journal_write(j,r,initial=True)
@@ -269,19 +322,17 @@ def replace_transaction(source,replacement,raw,result,check_before,check_after,c
         exchange(source,replacement);sync_dir(source.parent)
         need(module_bytes(source)==result and module_bytes(replacement)==raw,'SWAP_READBACK')
         check_after()
-        ctl('start',*TIMERS);need(all(active(u) for u in TIMERS),'TIMER_RESTORE')
     except Exception:
-        try:recover(source,r,check_recovery)
+        try:recover(source,r,check_recovery,check_scope)
         except Exception:
-            # Record already durable. Both generations retained; no forced stop.
-            # A subsequent invocation enters recovery BEFORE normal preflight.
-            print('V2_RECOVERY_PENDING_RETAINED_JOURNAL_RERUN_SAME_INSTALLER',flush=True)
+            print('V2_RECOVERY_RETAINED_JOURNAL_RERUN_SAME_INSTALLER',flush=True)
             raise
         raise
-    # Commit record last, outside rollback catch: if its durability is uncertain,
-    # never roll back while a COMMITTED record might already exist. Re-entry
-    # verifies actual generation/timers and resolves either recorded outcome.
-    journal_write(j,{**r,'status':'COMMITTED'})
+    # No timer activation inside rollback region. If terminal write/fsync is
+    # uncertain, stop here with timers stopped; reentry resolves recorded bytes.
+    terminal={**r,'status':'COMMITTED'}
+    journal_write(j,terminal)
+    restore_timers(source,terminal,check_scope)
 
 def install():
     need(os.geteuid()==0 and len(sys.argv)==1,'ROOT_FIXED_OPERATION');os.umask(0o077)
@@ -289,18 +340,20 @@ def install():
     for p,pin in GUARDS.items():need(sha(read(Path(p),False))==pin,'ORIGINAL_DEPENDENCY_PIN')
     with ExitStack() as locks:
         for p in (PULL/'.lock',STAGE/'.lock',ROOT/'qa.lock'):lock(locks,p)
-        def recovery_scope():
-            host_units(require_active_timers=False);original_request();no_old_feature_state()
+        def scope():
+            host_units(require_active_timers=False);original_request()
+            need(not os.path.lexists(STAGE/'.switch-pending.json'),'STAGE_SWITCH_PENDING')
             need(snapshot()[:2]==(ART,TREE),'STAGE_SELECTION');need(sha(read(ROOT/(TREE+'.receipt.json'),limit=8192))==NATIVE,'NATIVE_PIN');proc()
+        def recovery_scope():
+            scope();no_old_feature_state()
         j=journal_path(T)
         if os.path.lexists(j):
-            r=load_record(T);recovery_scope()
-            backup=T.parent/r['backup']
+            r=load_record(T)
             if r['status']=='PENDING':
-                recover(T,r,recovery_scope);print('V2_RECOVERED_OLD_GENERATION_NO_NEW_INSTALL',flush=True);return
-            expected=(r['new'],r['old']) if r['status']=='COMMITTED' else (r['old'],r['new'])
-            need((generation(T),generation(backup))==expected,'TRANSACTION_TERMINAL_DRIFT')
-            need(all(active(u) for u in TIMERS),'TRANSACTION_TERMINAL_TIMER_HOLD')
+                # If state exists, stop safely with the original checkpoint and
+                # both generations untouched; do not invent a rollback decision.
+                recover(T,r,recovery_scope,scope);print('V2_RECOVERED_OLD_GENERATION_NO_NEW_INSTALL',flush=True);return
+            restore_timers(T,r,scope)
             print('ALREADY_V2_EXACT_NO_MUTATION' if r['status']=='COMMITTED' else 'V2_ROLLED_BACK_NO_AUTOMATIC_RETRY',flush=True);return
         raw=module_bytes(T)
         if source_state(raw):
@@ -313,7 +366,7 @@ def install():
             recovery_scope();need(module_bytes(T)==raw and snapshot()==selected and proc()==before,'PRE_SWAP_DRIFT')
         def check_after():
             recovery_scope();need(proc()==before and snapshot()==selected,'SITE_OR_STAGE_DRIFT')
-        replace_transaction(T,replacement,raw,result,check_before,check_after,recovery_scope)
+        replace_transaction(T,replacement,raw,result,check_before,check_after,recovery_scope,scope)
         print('V2_MODULES_INSTALLED_READBACK_PASS_NO_NEW_PLAN_NO_BUSINESS',flush=True)
         print('PRIVATE_ORIGINAL_BACKUP_RETAINED',flush=True)
 
