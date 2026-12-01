@@ -29,6 +29,7 @@ on:
       - "ops/activate_existing_staging_pull.sh"
       - "ops/bootstrap_staging_github_pull.sh"
       - "ops/staging-request.json"
+      - "ops/maintenance-request.json"
       - "ops/AUTOMATION_BRIDGE.md"
       - "ops/stage_health_oidc_gateway.py"
       - "ops/test_stage_health_oidc_gateway.py"
@@ -68,6 +69,7 @@ on:
       - "ops/activate_existing_staging_pull.sh"
       - "ops/bootstrap_staging_github_pull.sh"
       - "ops/staging-request.json"
+      - "ops/maintenance-request.json"
       - "ops/AUTOMATION_BRIDGE.md"
       - "ops/stage_health_oidc_gateway.py"
       - "ops/test_stage_health_oidc_gateway.py"
@@ -87,6 +89,7 @@ jobs:
     timeout-minutes: 3
     outputs:
       tooling_only: ${{ steps.boundary.outputs.tooling_only }}
+      maintenance_verifier_changed: ${{ steps.boundary.outputs.maintenance_verifier_changed }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -99,7 +102,7 @@ jobs:
           import os
           import subprocess
           changed = subprocess.check_output(
-              ["git", "diff", "--name-only", "origin/main...HEAD"], text=True
+              ["git", "diff", "--no-renames", "--name-only", "origin/main...HEAD"], text=True
           ).splitlines()
           allowed = (
               "p0/", "p1/", "p2/", "p3/",
@@ -132,6 +135,9 @@ jobs:
               "ops/activate_existing_staging_pull.sh",
               "ops/bootstrap_staging_github_pull.sh",
               "ops/staging-request.json",
+              "ops/maintenance-request.json",
+              "p3/maintenance_commission_verify.py",
+              "p3/test_maintenance_commission_verify.py",
               "ops/AUTOMATION_BRIDGE.md",
               ".github/workflows/automation-bridge-tests.yml",
               "p3/direct_deploy_publish.py",
@@ -172,9 +178,13 @@ jobs:
           ]
           if forbidden:
               raise SystemExit("RELEASE_BOUNDARY_FAILURE: " + repr(forbidden))
+          if "ops/maintenance-request.json" in changed and set(changed) != {"ops/maintenance-request.json"}:
+              raise SystemExit("MAINTENANCE_POINTER_MUST_BE_ONLY_CHANGE")
           tooling_only = bool(changed) and set(changed) <= tooling
+          maintenance_verifier_changed = bool(set(changed) & {"p3/maintenance_commission_verify.py", "p3/test_maintenance_commission_verify.py", ".github/workflows/verify-v1286-live.yml"})
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("tooling_only=" + str(tooling_only).lower(), file=output)
+              print("maintenance_verifier_changed=" + str(maintenance_verifier_changed).lower(), file=output)
           print("SIGNED_CHANNEL_UNCHANGED", True)
           print("APPROVED_DIFF_FILES", len(changed))
           PY
@@ -353,5 +363,8 @@ jobs:
           python3 -m unittest discover -s ops -p 'test_enable_stage_oidc_https_caddy_once.py' -v
           python3 -m py_compile ops/enable_stage_oidc_https_caddy_once.py
           bash -n ops/bootstrap_stage_oidc_gateway.sh
+      - name: Six targeted read-only maintenance proof checks (no OIDC token)
+        if: needs.release-boundary.outputs.maintenance_verifier_changed == 'true'
+        run: python3 -m unittest discover -s p3 -p 'test_maintenance_commission_verify.py' -v
       - name: Confirm this workflow does not publish to VPS
         run: echo "GITHUB_MAIN_SIGNED_CHANNEL_VERIFIED; NO_DEPLOYMENT_PERFORMED"
