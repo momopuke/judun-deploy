@@ -48,4 +48,22 @@ class Tests(unittest.TestCase):
             self.assertEqual(json.loads(x.git(['show',one+':diagnostic.json'],remote,env)),d)
             repo=next(state.glob('*/repo'));(repo/'diagnostic.json').write_text('tamper')
             with self.assertRaises(ValueError):h.deliver(x,d,state,env,str(remote))
+
+    def functional(self):
+        self.plan.update(model_policy='functional_core_with_signed_routes', allowed_core_models=['gemini-fixture','gemini-backup'])
+        self.native.update(core_model='gemini-backup',core_fallback=True,report_cache_hit=False,performance={'core_incremental_cache_hit':0})
+        self.native['paid_theme_models']={}
+    def test_v2_valid_fallback_no_false_hold(self):
+        self.functional();self.assertIsNone(self.classify())
+    def test_v2_unlisted_route_negative_only(self):
+        self.functional();self.native['core_model']='gemini-unlisted'
+        d=self.classify();self.assertEqual(d['schema'],'judun.feature-terminal-hold.v2')
+        self.assertEqual(d['code'],'CORE_MODEL_NOT_ALLOWED');self.assertFalse(d['release_approval'])
+        self.assertNotIn(b'DO_NOT_EXPORT',h.raw_doc(d));self.assertNotIn('trace_counts',d)
+    def test_v2_cache_or_inconsistent_fallback_holds(self):
+        self.functional();self.native['report_cache_hit']=True
+        self.assertEqual(self.classify()['code'],'FRESH_CORE_MODEL_NOT_PROVEN')
+        self.native['report_cache_hit']=False;self.native['core_fallback']=False
+        self.assertEqual(self.classify()['code'],'CORE_FALLBACK_NOT_PROVEN')
+
 if __name__=='__main__':unittest.main()
