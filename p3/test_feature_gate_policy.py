@@ -65,4 +65,23 @@ class Gate(unittest.TestCase):
   self.target={**self.target,'expected_display_version':'v1.2.200','target_artifact_id':'JUDUN-1.2.200-FIXTURE','target_build_instance_id':'1.2.200-FIXTURE','expected_source_tree_sha256':'f'*64}
   self.paths=p.paths(self.target);self.plan['identity']=p.target_identity(self.target);self.plan['checks']=['vendor_markup'];self.files=dict(zip(self.paths[:2],self.sign(self.plan)))
   with self.assertRaisesRegex(ValueError,'MANDATORY_ALL_CHECKS_REQUIRED'):self.verify()
+
+ def functional(self):
+  self.plan.update(schema='judun.feature-qa-plan.v2',model_policy='functional_core_with_signed_routes',allowed_core_models=['gemini-fixture','gemini-fixture-fallback'],max_preview_seconds=110)
+  raw,sig=self.sign(self.plan);self.files.update(zip(self.paths[:2],(raw,sig)))
+  self.proof['plan_sha256']=f.sha(raw)
+  for b in self.att['feature_qa_builds']:b.update(f.summarize_live(self.proof,b))
+  self.review.update(schema='judun.feature-release-review.v2',plan_sha256=f.sha(raw),review_checks={k:'e'*64 for k in f.FUNCTIONAL_REVIEW_CHECKS})
+  self.files.update(zip(self.paths[2:],self.sign(self.review)))
+ def test_functional_plan_positive(self):
+  self.functional();self.assertEqual(self.verify(),'a'*64)
+ def test_functional_paid_entitlement_required(self):
+  self.functional();del self.review['review_checks']['paid_entitlement'];self.files.update(zip(self.paths[2:],self.sign(self.review)));self.assertRaises(ValueError,self.verify)
+ def test_functional_old_review_rejected(self):
+  self.functional();self.review['schema']='judun.feature-release-review.v1';self.files.update(zip(self.paths[2:],self.sign(self.review)));self.assertRaises(ValueError,self.verify)
+ def test_functional_old_plan_oidc_rejected(self):
+  old=self.proof['plan_sha256'];self.functional()
+  for b in self.att['feature_qa_builds']:b['feature_plan_sha256']=old
+  self.assertRaises(ValueError,self.verify)
+
 if __name__=='__main__':unittest.main(verbosity=2)
