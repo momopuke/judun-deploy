@@ -254,6 +254,25 @@ def read_any_hold(commit, target, plan_sha, live, *, list_refs, fetch, functiona
     return None
 
 
+def require_single_os_thread():
+    """The Linux wall-alarm/spawn protocol is valid only in the sole main thread."""
+    import threading
+    need(threading.current_thread() is threading.main_thread(), 'QA_WAIT_MAIN_THREAD_REQUIRED_HOLD')
+    try:
+        tids = os.listdir('/proc/self/task')
+    except OSError:
+        raise ValueError('QA_WAIT_THREAD_STATE_UNVERIFIED_HOLD') from None
+    need(tids == [str(os.getpid())] and threading.get_native_id() == os.getpid(),
+         'QA_WAIT_SINGLE_OS_THREAD_REQUIRED_HOLD')
+
+
+def require_alarm_clear():
+    import signal
+    require_single_os_thread()
+    need(signal.SIGALRM not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+         and signal.SIGALRM not in signal.sigpending(), 'QA_WAIT_ALARM_STATE_HOLD')
+
+
 def git_hold_refs(prefix):
     import signal
     import subprocess
@@ -261,9 +280,11 @@ def git_hold_refs(prefix):
     proc = None
     # Do not allow the outer wall alarm to interrupt between spawning the
     # isolated process group and retaining its handle for guaranteed cleanup.
+    require_alarm_clear()
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
     try:
         try:
+            require_single_os_thread()
             proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, start_new_session=True, env={**os.environ,'GIT_TERMINAL_PROMPT':'0'})
         finally:
@@ -299,6 +320,7 @@ def wall_call(fn, seconds):
     """Linux CI main-thread wall guard, not a socket inactivity timeout."""
     import signal
     need(math.isfinite(seconds) and seconds > 0, 'QA_WAIT_WALL_BOUNDS')
+    require_alarm_clear()
     need(signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0), 'QA_WAIT_TIMER_BUSY')
     def expired(signum, frame):
         raise _WallLimit()
@@ -306,7 +328,9 @@ def wall_call(fn, seconds):
     try:
         signal.setitimer(signal.ITIMER_REAL, seconds)
         try:
-            return fn()
+            result = fn()
+            require_single_os_thread()
+            return result
         except _WallLimit:
             raise TimeoutError('QA_WAIT_WALL_LIMIT_HOLD') from None
     finally:

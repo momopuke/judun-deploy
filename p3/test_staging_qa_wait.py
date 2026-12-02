@@ -138,6 +138,58 @@ class LatencyCadenceTests(unittest.TestCase):
         self.assertEqual(scans,[15,45]); self.assertEqual(self.delays,[15,15,15,15]); self.attest.assert_called_once()
 
 class WallBoundaryTests(unittest.TestCase):
+    def test_real_extra_os_thread_fails_closed_before_timer_and_spawn(self):
+        import signal, threading
+        from unittest.mock import patch
+        started = threading.Event()
+        done = threading.Event()
+        def worker():
+            started.set()
+            done.wait(5)
+        t = threading.Thread(target=worker)
+        t.start()
+        try:
+            self.assertTrue(started.wait(2))
+            with patch.object(subprocess, 'Popen') as spawn:
+                with self.assertRaisesRegex(ValueError, 'SINGLE_OS_THREAD_REQUIRED_HOLD'):
+                    w.wall_call(lambda: None, 1)
+                with self.assertRaisesRegex(ValueError, 'SINGLE_OS_THREAD_REQUIRED_HOLD'):
+                    w.git_hold_refs('refs/heads/fixture/')
+                spawn.assert_not_called()
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0., 0.))
+        finally:
+            done.set()
+            t.join(2)
+        self.assertFalse(t.is_alive())
+
+    def test_preblocked_alarm_fails_closed(self):
+        import signal
+        from unittest.mock import patch
+        old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+        try:
+            with patch.object(subprocess, 'Popen') as spawn:
+                with self.assertRaisesRegex(ValueError, 'ALARM_STATE_HOLD'):
+                    w.wall_call(lambda: None, 1)
+                with self.assertRaisesRegex(ValueError, 'ALARM_STATE_HOLD'):
+                    w.git_hold_refs('refs/heads/fixture/')
+                spawn.assert_not_called()
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0., 0.))
+            self.assertIn(signal.SIGALRM, signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+    def test_unverified_os_thread_inventory_fails_closed(self):
+        import signal
+        from unittest.mock import patch
+        with patch.object(w.os, 'listdir', side_effect=PermissionError):
+            with patch.object(subprocess, 'Popen') as spawn:
+                with self.assertRaisesRegex(ValueError, 'THREAD_STATE_UNVERIFIED_HOLD'):
+                    w.wall_call(lambda: None, 1)
+                with self.assertRaisesRegex(ValueError, 'THREAD_STATE_UNVERIFIED_HOLD'):
+                    w.git_hold_refs('refs/heads/fixture/')
+                spawn.assert_not_called()
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0., 0.))
+
     def test_slow_nested_retry_cannot_swallow_wall_limit(self):
         import signal, time
         def slow():
