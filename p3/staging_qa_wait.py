@@ -19,7 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 READY = 'EVIDENCE_READY_NOT_RELEASE_APPROVAL'
 HEX = re.compile(r'[0-9a-f]{64}\Z')
 MAX_SECONDS = 70 * 60
-POLL_SECONDS = 90
+POLL_SECONDS = 90  # maximum ordinary backoff, not the healthy cadence
+FAST_POLL_SECONDS = 15
+HOLD_SCAN_SECONDS = 30
 
 
 def need(ok, code):
@@ -257,29 +259,57 @@ def git_hold_refs(prefix):
     return r.stdout
 
 
+def retry_delay(error, interval, transient):
+    """Bound ordinary retries; respect an explicit server Retry-After."""
+    delay = min(POLL_SECONDS, interval * (2 ** transient))
+    if isinstance(error, HTTPError) and error.headers is not None:
+        hint = error.headers.get('Retry-After')
+        if hint is not None:
+            hint = hint.strip()
+            if re.fullmatch(r'[0-9]{1,9}', hint):
+                return max(delay, int(hint))
+            from email.utils import parsedate_to_datetime
+            try:
+                date = parsedate_to_datetime(hint)
+                if date.tzinfo is None:
+                    raise ValueError('timezone required')
+                return max(delay, math.ceil(date.timestamp() - time.time()))
+            except (ValueError, TypeError, OverflowError, OSError):
+                # An unparseable server throttle is not permission to retry.
+                raise error
+    return delay
+
+
 def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, clock=time.monotonic, sleep=time.sleep,
-         max_seconds=MAX_SECONDS, interval=POLL_SECONDS, read_hold=None, reuse_initial=True):
+         max_seconds=MAX_SECONDS, interval=FAST_POLL_SECONDS, read_hold=None, reuse_initial=True,
+         hold_interval=None):
     need(type(max_seconds) is int and 0 < max_seconds <= MAX_SECONDS and
          type(interval) is int and 1 <= interval <= POLL_SECONDS, 'QA_WAIT_BOUNDS')
+    if hold_interval is None:
+        hold_interval = interval
+    need(type(hold_interval) is int and interval <= hold_interval <= POLL_SECONDS, 'QA_WAIT_HOLD_BOUNDS')
     need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
     initial_ready = receipt_ready(initial, target, commit, plan_sha)
     if initial_ready and reuse_initial:
         return initial, 'INITIAL_RECEIPT_ALREADY_READY'
     deadline = clock() + max_seconds
     transient = 0
+    delay = interval
+    next_hold = None
     while True:
         remaining = deadline - clock()
         if remaining <= 0:
             raise TimeoutError('QA_WAIT_RECEIPT_TIMEOUT_HOLD')
-        sleep(min(interval, remaining))
+        sleep(min(delay, remaining))
         if clock() >= deadline:
             raise TimeoutError('QA_WAIT_RECEIPT_TIMEOUT_HOLD')
         try:
             need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
             live = read_build()
             ready = build_ready(live, target, plan_sha)
-            if not ready and read_hold is not None:
+            if not ready and read_hold is not None and (next_hold is None or clock() >= next_hold):
                 code = read_hold(live)
+                next_hold = clock() + hold_interval
                 if code:
                     need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
                     raise ValueError('QA_WAIT_TERMINAL_HOLD_' + code)
@@ -299,8 +329,10 @@ def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, cloc
             transient += 1
             if transient >= 3:
                 raise
+            delay = retry_delay(e, interval, transient)
             continue
         transient = 0
+        delay = interval
 
 
 def same_ready_evidence(initial, live, target, commit, plan_sha):
@@ -369,7 +401,7 @@ def main(commit, *, check_only=False, resume=False):
         read_build=lambda: oidc.fetch_health('/health/build', oidc.github_id_token()),
         attest=attest,
         read_hold=lambda live: read_any_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch,functional=functional),
-        reuse_initial=not resume)
+        reuse_initial=not resume, hold_interval=HOLD_SCAN_SECONDS)
     with ready_path.open('x', encoding='utf-8') as output:
         output.write(json.dumps(result, sort_keys=True) + '\n')
     print('QA_WAIT_RECEIPT_READY_NOT_RELEASE_APPROVAL', reason, flush=True)

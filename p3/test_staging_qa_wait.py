@@ -19,7 +19,7 @@ B={**I,'status':'ok','manifest_status':'ok',**N,**F}
 def receipt(n=PN,f=PF,**kw):
     return {'schema':'judun.staging-request-readback.v1','result':'PASS','candidate_commit':C,'first':I,'second':I,'first_at_epoch':100,'second_at_epoch':165,'observed_seconds':65,'native_qa':n,'native_qa_first':n,'native_qa_second':n,'feature_qa':f,'feature_qa_builds':[B,B] if f==F else [],**kw}
 class WaitTests(unittest.TestCase):
-    def setup_call(self,reads,results=(),initial=None,plan=P,pointers=None,limit=10):
+    def setup_call(self,reads,results=(),initial=None,plan=P,pointers=None,limit=20):
         self.t=0; self.read=Mock(side_effect=reads);self.attest=Mock(side_effect=results);self.pointer=Mock(side_effect=pointers) if pointers else Mock(return_value=C)
         def sleep(s): self.t+=s
         return w.wait(C,T,plan,initial or receipt(),pointer=self.pointer,read_build=self.read,attest=self.attest,clock=lambda:self.t,sleep=sleep,max_seconds=limit,interval=2)
@@ -102,6 +102,41 @@ class WaitTests(unittest.TestCase):
     def test_error_fails_closed(self):
         with self.assertRaises(OSError):self.setup_call([OSError('read failure')])
         self.attest.assert_not_called()
+class LatencyCadenceTests(unittest.TestCase):
+    def run_wait(self, reads, *, limit=120, read_hold=None, hold_interval=None):
+        self.t = 0
+        self.delays = []
+        self.read = Mock(side_effect=reads)
+        self.attest = Mock(return_value=receipt(N,F))
+        def sleep(seconds):
+            self.delays.append(seconds)
+            self.t += seconds
+        return w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=self.read,
+            attest=self.attest,clock=lambda:self.t,sleep=sleep,max_seconds=limit,
+            read_hold=read_hold,hold_interval=hold_interval)
+    def test_healthy_first_observation_within_15_seconds(self):
+        self.run_wait([B]); self.assertEqual(self.delays,[15]); self.attest.assert_called_once()
+    def test_transient_backoff_and_reset(self):
+        self.run_wait([URLError('temporary'),URLError('temporary'),{**B,**PN,**PF},B],limit=130)
+        self.assertEqual(self.delays,[15,30,60,15]); self.attest.assert_called_once()
+    def test_server_retry_after_respected(self):
+        self.run_wait([HTTPError('https://example.invalid',429,'throttled',{'Retry-After':'45'},None),B])
+        self.assertEqual(self.delays,[15,45]); self.attest.assert_called_once()
+    def test_retry_after_cannot_extend_wait_budget(self):
+        with self.assertRaisesRegex(TimeoutError,'TIMEOUT_HOLD'):
+            self.run_wait([HTTPError('https://example.invalid',429,'throttled',{'Retry-After':'90'},None)],limit=40)
+        self.assertEqual(self.delays,[15,25]); self.attest.assert_not_called()
+    def test_invalid_server_throttle_fails_closed(self):
+        with self.assertRaises(HTTPError):
+            self.run_wait([HTTPError('https://example.invalid',429,'throttled',{'Retry-After':'bad'},None)])
+        self.assertEqual(self.delays,[15]); self.attest.assert_not_called()
+    def test_hold_scan_separate_bounded_cadence(self):
+        scans=[]
+        def hold(live): scans.append(self.t); return None
+        pending={**B,**PN,**PF}
+        self.run_wait([pending,pending,pending,B],read_hold=hold,hold_interval=30)
+        self.assertEqual(scans,[15,45]); self.assertEqual(self.delays,[15,15,15,15]); self.attest.assert_called_once()
+
 class IsolatedEntryTests(unittest.TestCase):
     def invoke(self, args, initial, build, pointer=C):
         # Exercise the real -I -B command with local-only fixtures. No secrets,
