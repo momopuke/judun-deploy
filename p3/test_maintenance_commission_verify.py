@@ -101,4 +101,75 @@ class Commission(unittest.TestCase):
     def test_installer_pin(self):
         with self.assertRaisesRegex(ValueError,'INSTALLER_PIN'):q.extract_reviewed(b'wrong',Path(self.tmp.name))
 
+    def advisory_fixture(self, **changes):
+        body = {'schema': 'judun.maintenance-negative-observation.v1',
+                'status': 'GIT_ADVISORY_ONLY_NOT_HOST_PROOF', 'request_commit': self.commit,
+                'request_sha256': q.sha(self.raw), 'request_id': self.req['request_id'],
+                'operation': self.req['operation'], 'artifact': self.req['artifact'],
+                'tree': self.req['tree'], 'native_receipt_sha256': self.req['receipt_sha256'],
+                'phase': 'ADMISSION', 'reason': 'EXPIRED_NOT_ADMITTED'}
+        body.update(changes)
+        raw = self.delivery.canonical(body)
+        blob = q.git_object_sha('blob', raw)
+        tree = q.git_object_sha('tree', b'100644 maintenance-hold.json\0' + bytes.fromhex(blob))
+        head = q.git_object_sha('commit', (f'tree {tree}\n'
+               'author Judun Maintenance Advisory <judun-qa@users.noreply.github.com> 946684800 +0000\n'
+               'committer Judun Maintenance Advisory <judun-qa@users.noreply.github.com> 946684800 +0000\n'
+               '\nFixed maintenance negative observation\n').encode())
+        return head, raw
+
+    def test_advisory_exact(self):
+        head, raw = self.advisory_fixture()
+        r = q.timeout_advisory(self.commit, self.raw, self.req, self.gate,
+                               lookup=lambda *_: head, read=lambda *_: raw)
+        self.assertEqual(r['reason'], 'EXPIRED_NOT_ADMITTED')
+        self.assertEqual(r['status'], 'ADVISORY_OBSERVED_NOT_HOST_PROOF')
+        self.assertFalse(r['oidc_pass'])
+        self.assertFalse(r['release_authorized'])
+
+    def test_advisory_missing(self):
+        self.assertIsNone(q.timeout_advisory(self.commit, self.raw, self.req, self.gate,
+                                            lookup=lambda *_: None))
+
+    def test_advisory_wrong_object_or_drift(self):
+        head, raw = self.advisory_fixture()
+        for heads in ((self.head, self.head), (head, self.head), (head, None)):
+            with self.subTest(heads=heads), self.assertRaises(ValueError):
+                it = iter(heads)
+                q.timeout_advisory(self.commit, self.raw, self.req, self.gate,
+                                   lookup=lambda *_: next(it), read=lambda *_: raw)
+
+    def test_advisory_binding_and_enum(self):
+        for changes in ({'reason':'UNREVIEWED'}, {'phase':'UNREVIEWED'}, {'request_id':'0'*64},
+                        {'release_authorized':True}, {'operation':'reconcile_existing_native_summary'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                head, raw = self.advisory_fixture(**changes)
+                q.timeout_advisory(self.commit, self.raw, self.req, self.gate,
+                                   lookup=lambda *_: head, read=lambda *_: raw)
+
+    def test_positive_does_not_inspect_advisory(self):
+        self.assertEqual(q.await_or_report_advisory(self.commit, self.raw, self.req, self.gate,
+                         self.summary, await_positive=lambda *_: 'existing-proof',
+                         inspect=lambda *_: self.fail('unexpected advisory read')), 'existing-proof')
+
+    def test_timeout_routes_are_never_success(self):
+        def fail(*_): raise ValueError('MAINTENANCE_DELIVERY_TIMEOUT_HOLD')
+        def unavailable(*_): raise OSError('private diagnostic not logged')
+        for inspect, expected in (
+                (lambda *_: None, 'MAINTENANCE_DELIVERY_TIMEOUT_HOLD'),
+                (unavailable, 'MAINTENANCE_ADVISORY_UNVERIFIED_HOLD'),
+                (lambda *_: {'status':'ADVISORY_OBSERVED_NOT_HOST_PROOF'},
+                 'MAINTENANCE_ADVISORY_OBSERVED_NOT_HOST_PROOF_HOLD')):
+            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
+                q.await_or_report_advisory(self.commit, self.raw, self.req, self.gate,
+                                           self.summary, await_positive=fail, inspect=inspect)
+
+    def test_non_timeout_failure_is_preserved(self):
+        def fail(*_): raise ValueError('OIDC_SUMMARY_CHANGED_OR_STALE')
+        with self.assertRaisesRegex(ValueError, 'OIDC_SUMMARY_CHANGED_OR_STALE'):
+            q.await_or_report_advisory(self.commit, self.raw, self.req, self.gate, self.summary,
+                                       await_positive=fail,
+                                       inspect=lambda *_: self.fail('unexpected advisory read'))
+
+
 if __name__=='__main__':unittest.main()

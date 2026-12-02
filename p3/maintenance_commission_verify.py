@@ -112,6 +112,87 @@ def await_delivery(commit,raw,request,gate,summary,*,lookup=immutable_delivery_r
     raise ValueError('MAINTENANCE_DELIVERY_TIMEOUT_HOLD')
 
 
+# Read-only V3 advisory format. This is not host-authenticated evidence.
+ADVISORY_PHASES = frozenset(('PRIOR_LOOKUP', 'ADMISSION', 'DELIVERY'))
+ADVISORY_REASONS = frozenset('''EXPIRED_NOT_ADMITTED ADMISSION_DEFERRED UNCLASSIFIED
+IO_PERMISSION IO_MISSING IO_TIMEOUT IO_OTHER SUBPROCESS_TIMEOUT
+ROOT_REQUIRED SIZE DUPLICATE_FIELD NONFINITE_JSON SIGNER_PIN SIG_SIZE SIG_ENCODING SIG_LENGTH SIGNATURE FIELDS FEATURE_PLAN_HASH AUDIENCE OPERATION HASH_FIELDS ARTIFACT EXPIRED_OR_FUTURE STATE_PATH STATE_MODE STATE_PARENT REPLAY_OR_UNKNOWN_RESULT LEDGER_RECORD LEDGER_FIELDS LEDGER_IDENTITY LEDGER_QUOTA LEDGER_ENTRY LEDGER_UNSAFE SEMANTIC_UNKNOWN_RESULT DISABLED SNAPSHOT_MISMATCH LOCAL_OPERATION_REGISTRY EXPIRED_BEFORE_ADMISSION PRE_OPERATION_IDENTITY_DRIFT DISABLED_AFTER_RESERVE EXPIRED_AFTER_RESERVE RESULT_OPERATION_MISMATCH POST_OPERATION_IDENTITY_DRIFT LEDGER_RECEIPT_BINDING PIN_PATH PIN_PARENT PIN_FILE PIN_MISMATCH SWITCH_PENDING ORIGINAL_PASS_REQUIRED SNAPSHOT_DRIFT LOCK_CONTRACT_CHANGED ORIGINAL_CONDITION_REJECTED ORIGINAL_CONDITION_HOLD FEATURE_PRIVATE_FILE FEATURE_FILE_SIZE FEATURE_ROUTE FEATURE_PAYMENT_ORDER_PRESENT FEATURE_SOURCE_IDENTITY FEATURE_PLAN_REDIRECT FEATURE_PLAN_PATH FEATURE_PLAN_LIMIT FEATURE_PLAN_ORIGIN FEATURE_PLAN_SIZE FEATURE_PLAN_CHANGED FEATURE_PLAN_SCOPE FEATURE_TREE FEATURE_NATIVE_PIN FEATURE_NATIVE_IDENTITY FEATURE_CHECKPOINT_IDENTITY FEATURE_CASE_IDENTITY FEATURE_FIXTURE FEATURE_CHECKPOINT_CHANGED FETCH_REDIRECT FETCH_PATH_LIMIT FETCH_ORIGIN FETCH_SIZE POINTER_SIZE POINTER_FIELDS POINTER_COMMIT ENVELOPE_SIZE POINTER_CHANGED RETURN_FIELDS RETURN_BINDING RETURN_STATUS RETURN_COMMIT DELIVERY_HEAD DELIVERY_TREE DELIVERY_REF DELIVERY_CONFLICT DELIVERY_READBACK SUMMARY_PATH SUMMARY_PARENT SUMMARY_FIELDS SUMMARY_SCHEMA SUMMARY_ARTIFACT SUMMARY_HASH SUMMARY_COMMIT DELIVERY_RESULT DELIVERY_BYTES SUMMARY_MODE SUMMARY_READBACK MISSING_LEDGER_RECEIPT STALE_CANDIDATE STALE_NATIVE_RECEIPT COMMISSIONING_READONLY_ONLY'''.split())
+
+
+def advisory_head(commit, request_hash):
+    need(SHA40.fullmatch(commit) and re.fullmatch(r'[0-9a-f]{64}', request_hash), 'ADVISORY_REF_BINDING')
+    ref = 'refs/heads/judun-maintenance-holds/' + commit + '-' + request_hash
+    out = subprocess.check_output(['git', '-c', 'credential.helper=', 'ls-remote', '--refs',
+                                   'https://github.com/' + REPO + '.git', ref],
+                                  timeout=8, text=True).strip()
+    if not out:
+        return None
+    fields = out.split()
+    need(len(fields) == 2 and fields[1] == ref and SHA40.fullmatch(fields[0]), 'ADVISORY_REF')
+    return fields[0]
+
+
+def git_object_sha(kind, raw):
+    return hashlib.sha1(kind.encode() + b' ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
+
+
+def timeout_advisory(commit, raw, request, gate, *, lookup=advisory_head, read=get):
+    # Caller is main(), after original signature and readonly scope validation.
+    # No request mutation, host operation, OIDC request, replay or release authority.
+    need(request.get('operation') in READONLY_OPS and gate.strict(raw) == request, 'ADVISORY_REQUEST_BINDING')
+    need(SHA40.fullmatch(commit), 'ADVISORY_REQUEST_COMMIT')
+    digest = sha(raw)
+    head = lookup(commit, digest)
+    if head is None:
+        return None
+    need(type(head) is str and SHA40.fullmatch(head), 'ADVISORY_HEAD')
+    body = read(head + '/maintenance-hold.json', 8192)
+    data = gate.strict(body)
+    need(type(data) is dict, 'ADVISORY_BODY')
+    phase, reason = data.get('phase'), data.get('reason')
+    need(type(phase) is str and type(reason) is str and phase in ADVISORY_PHASES
+         and reason in ADVISORY_REASONS, 'ADVISORY_ENUM')
+    expected = {'schema': 'judun.maintenance-negative-observation.v1',
+                'status': 'GIT_ADVISORY_ONLY_NOT_HOST_PROOF', 'request_commit': commit,
+                'request_sha256': digest, 'request_id': request['request_id'],
+                'operation': request['operation'], 'artifact': request['artifact'],
+                'tree': request['tree'], 'native_receipt_sha256': request['receipt_sha256'],
+                'phase': phase, 'reason': reason}
+    need(data == expected and body == json.dumps(expected, sort_keys=True, separators=(',', ':'),
+                                                 ensure_ascii=True).encode() + b'\n', 'ADVISORY_BODY_BINDING')
+    # Reconstruct the exact deterministic V3 single-file tree and root commit.
+    blob = git_object_sha('blob', body)
+    tree = git_object_sha('tree', b'100644 maintenance-hold.json\0' + bytes.fromhex(blob))
+    commit_body = (f'tree {tree}\n'
+                   'author Judun Maintenance Advisory <judun-qa@users.noreply.github.com> 946684800 +0000\n'
+                   'committer Judun Maintenance Advisory <judun-qa@users.noreply.github.com> 946684800 +0000\n'
+                   '\nFixed maintenance negative observation\n').encode()
+    need(git_object_sha('commit', commit_body) == head, 'ADVISORY_OBJECT_BINDING')
+    need(lookup(commit, digest) == head, 'ADVISORY_REF_DRIFT')
+    return {'status': 'ADVISORY_OBSERVED_NOT_HOST_PROOF', 'request_commit': commit,
+            'request_sha256': digest, 'delivery_commit': head, 'body_sha256': sha(body),
+            'phase': phase, 'reason': reason, 'oidc_pass': False, 'release_authorized': False}
+
+
+def await_or_report_advisory(commit, raw, request, gate, summary, *,
+                             await_positive=await_delivery, inspect=timeout_advisory):
+    # Positive proof retains its existing precedence and checks. Advisory is only
+    # read once after a specific positive timeout; it cannot return success.
+    try:
+        return await_positive(commit, raw, request, gate, summary)
+    except ValueError as exc:
+        if str(exc) != 'MAINTENANCE_DELIVERY_TIMEOUT_HOLD':
+            raise
+    try:
+        advisory = inspect(commit, raw, request, gate)
+    except Exception:
+        raise ValueError('MAINTENANCE_ADVISORY_UNVERIFIED_HOLD') from None
+    if advisory is None:
+        raise ValueError('MAINTENANCE_DELIVERY_TIMEOUT_HOLD')
+    print(json.dumps(advisory, sort_keys=True), flush=True)
+    raise ValueError('MAINTENANCE_ADVISORY_OBSERVED_NOT_HOST_PROOF_HOLD')
+
+
 def commissioning_commit(p):
     need(type(p) is dict and set(p)=={'maintenance_commit'},'POINTER')
     commit=p['maintenance_commit']
@@ -139,7 +220,7 @@ def main():
         public=Path('keys/release_signing_public.pem').read_bytes()
         request=gate.decode(raw,sig,public,time.time(),PIN,historical=True)
         need(request['operation'] in READONLY_OPS,'READONLY_COMMISSIONING_ONLY')
-        result=await_delivery(commit,raw,request,gate,summary)
+        result=await_or_report_advisory(commit,raw,request,gate,summary)
         latest=gate.strict(transport.fetch_fixed(transport.POINTER,2048))
         need(latest==p,'POINTER_SUPERSEDED')
         result['signature_sha256']=sha(sig)
