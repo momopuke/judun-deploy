@@ -4,6 +4,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+import subprocess
+from unittest import mock
 import maintenance_commission_verify as q
 
 class Commission(unittest.TestCase):
@@ -170,6 +172,41 @@ class Commission(unittest.TestCase):
             q.await_or_report_advisory(self.commit, self.raw, self.req, self.gate, self.summary,
                                        await_positive=fail,
                                        inspect=lambda *_: self.fail('unexpected advisory read'))
+
+
+    def test_advisory_read_process_deadline_and_hold(self):
+        # A continuously progressing child must still be killed at the total
+        # deadline, not given a fresh timeout for each byte.
+        code = ("import sys,time; "
+                "exec('for i in range(100):\\n sys.stdout.buffer.write(b\"x\"); "
+                "sys.stdout.buffer.flush(); time.sleep(0.05)')")
+        with mock.patch.object(q, 'ADVISORY_READER_CODE', code), \
+             mock.patch.object(q, 'ADVISORY_HTTP_SECONDS', 0.3):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                q.advisory_read(self.head+'/maintenance-hold.json', 8192)
+            def fail(*_):
+                raise ValueError('MAINTENANCE_DELIVERY_TIMEOUT_HOLD')
+            def inspect(*_):
+                return q.advisory_read(self.head+'/maintenance-hold.json', 8192)
+            with self.assertRaisesRegex(ValueError, 'MAINTENANCE_ADVISORY_UNVERIFIED_HOLD'):
+                q.await_or_report_advisory(self.commit, self.raw, self.req, self.gate,
+                                           self.summary, await_positive=fail, inspect=inspect)
+
+    def test_advisory_read_scope_and_bounded_output(self):
+        with mock.patch.object(q, 'ADVISORY_READER_CODE',
+                               "import sys; sys.stdout.buffer.write(b'valid')"):
+            self.assertEqual(q.advisory_read(self.head+'/maintenance-hold.json', 8192), b'valid')
+        with mock.patch.object(q.subprocess, 'run') as run:
+            for path, limit in (('other/maintenance-hold.json', 8192),
+                                (self.head+'/maintenance-receipt.json', 8192),
+                                (self.head+'/maintenance-hold.json', 8193)):
+                with self.subTest(path=path, limit=limit), self.assertRaisesRegex(ValueError, 'ADVISORY_READ_SCOPE'):
+                    q.advisory_read(path, limit)
+            run.assert_not_called()
+        with mock.patch.object(q, 'ADVISORY_READER_CODE',
+                               "import sys; sys.stdout.buffer.write(b'x'*8193)"):
+            with self.assertRaisesRegex(ValueError, 'ADVISORY_READ_SIZE'):
+                q.advisory_read(self.head+'/maintenance-hold.json', 8192)
 
 
 if __name__=='__main__':unittest.main()

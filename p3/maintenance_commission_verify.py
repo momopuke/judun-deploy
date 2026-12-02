@@ -136,7 +136,31 @@ def git_object_sha(kind, raw):
     return hashlib.sha1(kind.encode() + b' ' + str(len(raw)).encode() + b'\0' + raw).hexdigest()
 
 
-def timeout_advisory(commit, raw, request, gate, *, lookup=advisory_head, read=get):
+
+# The existing urllib timeout is a socket inactivity timeout. A separate
+# process gives the advisory-only HTTP read a total execution deadline even
+# if DNS, TLS or a trickling response stalls. Keep the positive path untouched.
+ADVISORY_HTTP_SECONDS = 10
+ADVISORY_READER_CODE = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "import maintenance_commission_verify as q; "
+    "sys.stdout.buffer.write(q.get(sys.argv[2], int(sys.argv[3])))"
+)
+
+
+def advisory_read(path, limit):
+    need(type(path) is str and re.fullmatch(r'[0-9a-f]{40}/maintenance-hold\.json', path)
+         and limit == 8192, 'ADVISORY_READ_SCOPE')
+    result = subprocess.run(
+        [sys.executable, '-I', '-B', '-c', ADVISORY_READER_CODE,
+         str(Path(__file__).resolve().parent), path, str(limit)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=ADVISORY_HTTP_SECONDS, check=True)
+    need(0 < len(result.stdout) <= limit, 'ADVISORY_READ_SIZE')
+    return result.stdout
+
+
+def timeout_advisory(commit, raw, request, gate, *, lookup=advisory_head, read=advisory_read):
     # Caller is main(), after original signature and readonly scope validation.
     # No request mutation, host operation, OIDC request, replay or release authority.
     need(request.get('operation') in READONLY_OPS and gate.strict(raw) == request, 'ADVISORY_REQUEST_BINDING')
