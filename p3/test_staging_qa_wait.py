@@ -137,6 +137,74 @@ class LatencyCadenceTests(unittest.TestCase):
         self.run_wait([pending,pending,pending,B],read_hold=hold,hold_interval=30)
         self.assertEqual(scans,[15,45]); self.assertEqual(self.delays,[15,15,15,15]); self.attest.assert_called_once()
 
+class WallBoundaryTests(unittest.TestCase):
+    def test_slow_nested_retry_cannot_swallow_wall_limit(self):
+        import signal, time
+        def slow():
+            while True:
+                try:
+                    time.sleep(1)
+                except Exception:
+                    pass
+        old = signal.getsignal(signal.SIGALRM)
+        with self.assertRaisesRegex(TimeoutError, 'WALL_LIMIT_HOLD'):
+            w.wall_call(slow, 0.05)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), old)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0,0.0))
+    def test_wall_guard_preserves_result_and_original_error(self):
+        self.assertEqual(w.wall_call(lambda: 'ok', 1), 'ok')
+        def fail():
+            raise ValueError('identity')
+        with self.assertRaisesRegex(ValueError, 'identity'):
+            w.wall_call(fail, 1)
+    def test_existing_alarm_not_overridden(self):
+        import signal
+        signal.setitimer(signal.ITIMER_REAL, 10)
+        try:
+            with self.assertRaisesRegex(ValueError, 'TIMER_BUSY'):
+                w.wall_call(lambda: None, 1)
+            self.assertGreater(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    def test_late_attestation_cannot_yield_ready(self):
+        now=[0]
+        def attest():
+            now[0]+=20
+            return receipt(N,F)
+        with self.assertRaisesRegex(TimeoutError, 'TIMEOUT_HOLD'):
+            w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=lambda:B,attest=attest,
+                clock=lambda:now[0],sleep=lambda s:now.__setitem__(0,now[0]+s),max_seconds=20,interval=2)
+    def test_late_negative_scan_never_approves(self):
+        now=[0]; attest=Mock()
+        def hold(live):
+            now[0]+=20
+            return 'MODEL_TARGET_NOT_PROVEN'
+        with self.assertRaisesRegex(TimeoutError, 'TIMEOUT_HOLD'):
+            w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=lambda:{**B,**PF},attest=attest,
+                clock=lambda:now[0],sleep=lambda s:now.__setitem__(0,now[0]+s),max_seconds=20,interval=2,read_hold=hold)
+        attest.assert_not_called()
+    def test_http_date_with_server_clock_skew(self):
+        from unittest.mock import patch
+        error=HTTPError('https://example.invalid',429,'throttled',
+            {'Retry-After':'Wed, 02 Dec 2026 09:01:00 GMT','Date':'Wed, 02 Dec 2026 09:00:00 GMT'},None)
+        with patch.object(w.time,'time',return_value=9999999999):
+            self.assertEqual(w.retry_delay(error,15,1),60)
+    def test_duplicate_retry_after_fails_closed(self):
+        from email.message import Message
+        headers=Message();headers['Retry-After']='1';headers['Retry-After']='60'
+        error=HTTPError('https://example.invalid',429,'throttled',headers,None)
+        with self.assertRaises(HTTPError):
+            w.retry_delay(error,15,1)
+    def test_pending_observation_not_heartbeat_and_ready_priority(self):
+        now=[0]; observed=[]; hold=Mock(side_effect=[None])
+        reads=Mock(side_effect=[{**B,**PF},B])
+        result,_=w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=reads,attest=lambda:receipt(N,F),
+            clock=lambda:now[0],sleep=lambda s:now.__setitem__(0,now[0]+s),max_seconds=20,interval=2,
+            read_hold=hold,observe=lambda state,elapsed:observed.append((state,elapsed)))
+        self.assertEqual(result,receipt(N,F))
+        self.assertEqual(observed,[('RECEIPT_PENDING_OBSERVED',2),('RECEIPT_READY_OBSERVED',4)])
+        hold.assert_called_once()
+
 class IsolatedEntryTests(unittest.TestCase):
     def invoke(self, args, initial, build, pointer=C):
         # Exercise the real -I -B command with local-only fixtures. No secrets,
