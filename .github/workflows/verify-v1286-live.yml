@@ -343,7 +343,7 @@ jobs:
     # GitHub Actions' short-lived token is scoped to issue comments only here.
     # Do not grant this job access to VPS, signer, or any Sites credential.
     needs: [classify-push, verify, postrelease-guard-offline, postrelease-dual-site-recheck, maintenance-commission-readonly]
-    if: ${{ always() && (needs.verify.result == 'failure' || needs.verify.result == 'cancelled' || needs.classify-push.result == 'failure' || needs.postrelease-guard-offline.result == 'failure' || needs.postrelease-dual-site-recheck.result == 'failure' || needs.postrelease-dual-site-recheck.result == 'cancelled' || needs.maintenance-commission-readonly.result == 'failure' || needs.maintenance-commission-readonly.result == 'cancelled') }}
+    if: ${{ always() && (needs.verify.result == 'failure' || needs.verify.result == 'cancelled' || needs.classify-push.result == 'failure' || needs.classify-push.result == 'cancelled' || needs.postrelease-guard-offline.result == 'failure' || needs.postrelease-guard-offline.result == 'cancelled' || needs.postrelease-dual-site-recheck.result == 'failure' || needs.postrelease-dual-site-recheck.result == 'cancelled' || needs.maintenance-commission-readonly.result == 'failure' || needs.maintenance-commission-readonly.result == 'cancelled') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:

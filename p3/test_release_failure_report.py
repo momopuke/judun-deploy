@@ -67,6 +67,19 @@ class FailureReportTest(unittest.TestCase):
         self.assertIn('issues: write', report)
         self.assertNotIn('id-token: write', report)
 
+    def test_workflow_reports_every_failed_or_cancelled_dependency(self):
+        workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
+        report = workflow.split('  report-failed-release:', 1)[1]
+        condition = next(line for line in report.splitlines() if line.startswith('    if:'))
+        jobs = ('classify-push', 'verify', 'postrelease-guard-offline',
+                'postrelease-dual-site-recheck', 'maintenance-commission-readonly')
+        for job in jobs:
+            for status in ('failure', 'cancelled'):
+                with self.subTest(job=job, status=status):
+                    self.assertIn("needs." + job + ".result == '" + status + "'", condition)
+        for status in ('success', 'skipped'):
+            self.assertNotIn("== '" + status + "'", condition)
+
     def test_feature_plan_updates_resume_readonly_qa(self):
         workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
         trigger = workflow.split('  workflow_dispatch:', 1)[0]
