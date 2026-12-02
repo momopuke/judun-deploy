@@ -1,0 +1,13 @@
+{
+  "schema": "judun.staging-deploy.v1",
+  "base_snapshot": "JUDUN-1.2.201-CORE-PREVIEW-RECOVERY-R6-20261130-bf9c9f2baf2bc5a8488678863c4ed37e91ece12eb86ac4637acca2c970403290",
+  "target": {
+    "version": "1.2.202",
+    "artifact_id": "JUDUN-1.2.202-STRUCTURED-CSV-CONSERVATIVE-20261202",
+    "build_instance_id": "1.2.202-STRUCTURED-CSV-CONSERVATIVE-20261202",
+    "source_tree_sha256": "6a80a58f57095be549442c4452229004170774ac961ec57cb8fb15113ad0f801",
+    "file_count": 98
+  },
+  "cms_sha256": "681ec784354f9ea9c2fcc2d05ff39ac03ac7d505a8b042f7a3f4e2d4804b284a",
+  "zip_sha256": "bf1d455fff9ab1081aecc4e1a4f54bef09a6cf6117589afe351900d707354a5b"
+}
