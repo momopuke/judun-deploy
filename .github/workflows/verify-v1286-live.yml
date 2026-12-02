@@ -298,7 +298,7 @@ jobs:
       - name: Preserve commissioning proof, not release approval
         uses: actions/upload-artifact@v4
         with:
-          name: judun-maintenance-commission-proof
+          name: judun-maintenance-commission-proof-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
           path: ${{ runner.temp }}/judun-maintenance-commission-proof.json
           if-no-files-found: error
           retention-days: 30
@@ -330,7 +330,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: judun-signed-dual-site-one-minute-evidence
+          name: judun-signed-dual-site-one-minute-evidence-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
           path: ${{ runner.temp }}/judun-postrelease-final.json
           if-no-files-found: ignore
           retention-days: 30
