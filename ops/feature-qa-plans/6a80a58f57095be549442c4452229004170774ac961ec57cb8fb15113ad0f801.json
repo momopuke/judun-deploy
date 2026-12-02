@@ -1,0 +1,22 @@
+{
+  "schema": "judun.feature-qa-plan.v2",
+  "identity": {
+    "version": "1.2.202",
+    "artifact_id": "JUDUN-1.2.202-STRUCTURED-CSV-CONSERVATIVE-20261202",
+    "build_instance_id": "1.2.202-STRUCTURED-CSV-CONSERVATIVE-20261202",
+    "source_tree_sha256": "6a80a58f57095be549442c4452229004170774ac961ec57cb8fb15113ad0f801",
+    "count": 98
+  },
+  "checks": [
+    "vendor_markup",
+    "native_model_trace",
+    "preview_110"
+  ],
+  "target_model": "gemini-4-hydrogen",
+  "max_preview_seconds": 110,
+  "model_policy": "functional_core_with_signed_routes",
+  "allowed_core_models": [
+    "gemini-4-hydrogen",
+    "gemini-3.5-flash-lite"
+  ]
+}
