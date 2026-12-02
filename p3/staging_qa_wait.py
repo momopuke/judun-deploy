@@ -255,11 +255,40 @@ def read_any_hold(commit, target, plan_sha, live, *, list_refs, fetch, functiona
 
 
 def git_hold_refs(prefix):
+    import signal
     import subprocess
-    r=subprocess.run(['git','ls-remote','--refs','https://github.com/momopuke/judun-deploy.git',prefix+'*'],
-                     capture_output=True,text=True,timeout=20,check=True,
-                     env={**os.environ,'GIT_TERMINAL_PROMPT':'0'})
-    return r.stdout
+    argv = ['git','ls-remote','--refs','https://github.com/momopuke/judun-deploy.git',prefix+'*']
+    proc = None
+    # Do not allow the outer wall alarm to interrupt between spawning the
+    # isolated process group and retaining its handle for guaranteed cleanup.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+    try:
+        try:
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, start_new_session=True, env={**os.environ,'GIT_TERMINAL_PROMPT':'0'})
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        out, err = proc.communicate(timeout=20)
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, argv, out, err)
+        return out
+    except BaseException as exc:
+        if proc is not None:
+            # Killing only Git can leave its remote helper running. Kill its
+            # own process group, never another job or the runner's group.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            finally:
+                try:
+                    proc.wait(timeout=2)
+                finally:
+                    proc.stdout.close()
+                    proc.stderr.close()
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise TimeoutError('QA_HOLD_GIT_TIMEOUT') from None
+        raise
 
 
 class _WallLimit(BaseException):

@@ -151,6 +151,50 @@ class WallBoundaryTests(unittest.TestCase):
             w.wall_call(slow, 0.05)
         self.assertEqual(signal.getsignal(signal.SIGALRM), old)
         self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0,0.0))
+    def test_hold_git_timeout_cleans_descendant_group(self):
+        import signal, time
+        from unittest.mock import patch
+        original = subprocess.Popen
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp) / 'helper.pid'
+            child_code = ('import subprocess,sys,time; '
+                'p=subprocess.Popen([sys.executable,"-S","-c","import time; time.sleep(30)"]); '
+                'open(sys.argv[1],"w").write(str(p.pid)); time.sleep(30)')
+            def fixture(argv, **kw):
+                self.assertTrue(kw['start_new_session'])
+                self.assertEqual(argv[:3], ['git','ls-remote','--refs'])
+                proc = original([sys.executable,'-S','-c',child_code,str(pidfile)], **kw)
+                # Spawn handshake before releasing the blocked outer alarm.
+                deadline = time.monotonic()+3
+                while not pidfile.exists() and time.monotonic()<deadline:
+                    time.sleep(0.01)
+                if not pidfile.exists():
+                    os.killpg(proc.pid,signal.SIGKILL)
+                    proc.wait(timeout=2)
+                    proc.stdout.close(); proc.stderr.close()
+                    self.fail('local fixture did not start')
+                return proc
+            def helper_running(pid):
+                try:
+                    state = Path('/proc',str(pid),'stat').read_text().rsplit(') ',1)[1].split()[0]
+                    return state not in ('Z','X')
+                except FileNotFoundError:
+                    return False
+            pid = None
+            try:
+                with patch.object(subprocess,'Popen',side_effect=fixture):
+                    with self.assertRaisesRegex(TimeoutError,'WALL_LIMIT_HOLD'):
+                        w.wall_call(lambda:w.git_hold_refs('refs/heads/judun-feature-hold/fixture-'), 1)
+                pid = int(pidfile.read_text())
+                deadline = time.monotonic()+2
+                while helper_running(pid) and time.monotonic()<deadline:
+                    time.sleep(0.01)
+                self.assertFalse(helper_running(pid))
+            finally:
+                if pid is None and pidfile.exists():
+                    pid = int(pidfile.read_text())
+                if pid is not None and helper_running(pid):
+                    os.kill(pid,signal.SIGKILL)
     def test_wall_guard_preserves_result_and_original_error(self):
         self.assertEqual(w.wall_call(lambda: 'ok', 1), 'ok')
         def fail():
