@@ -209,4 +209,52 @@ class Commission(unittest.TestCase):
                 q.advisory_read(self.head+'/maintenance-hold.json', 8192)
 
 
+
+    def readiness_fixture(self):
+        self.req.update(operation='verify_existing_native_readiness',
+                        target_sha256='5'*64, target_tree='6'*64)
+        self.raw=self.delivery.canonical(self.req)
+        receipt={k:self.req[k] for k in ('request_id','artifact','tree','receipt_sha256','operation')}
+        receipt.update(request_sha256=q.sha(self.raw),status='PASS',
+                       result='NATIVE_AUTHORIZED_READ_ZERO_PAYMENT')
+        self.body=self.delivery.envelope(self.commit,self.raw,receipt)
+        self.build['maintenance_receipt']=self.summary.derive(self.raw,receipt,{
+            'status':'GIT_DELIVERY_READBACK_ONLY','request_commit':self.commit,
+            'delivery_commit':self.head,'delivery_sha256':q.sha(self.body),
+            'receipt_sha256':q.sha(self.delivery.canonical(receipt))})
+
+    def test_native_readiness_proof_and_target_binding(self):
+        self.readiness_fixture()
+        proof=self.proof()
+        self.assertEqual(proof['operation_result'],'NATIVE_AUTHORIZED_READ_ZERO_PAYMENT')
+        self.assertEqual(proof['result'],'OIDC_HOST_LEDGER_GIT_BOUND_NOT_RELEASE_APPROVAL')
+        for field in ('target_tree','target_sha256'):
+            with self.subTest(field=field):
+                original=self.raw
+                self.raw=self.delivery.canonical(dict(self.req,**{field:'7'*64}))
+                try:
+                    with self.assertRaises(ValueError):self.proof()
+                finally:self.raw=original
+
+    def test_native_readiness_wrong_result_or_stale_summary(self):
+        self.readiness_fixture()
+        with self.assertRaises(ValueError):
+            self.proof(body=self.body.replace(b'NATIVE_AUTHORIZED_READ_ZERO_PAYMENT',b'ATTESTED'))
+        stale=copy.deepcopy(self.build)
+        stale['native_qa_receipt_sha256']='8'*64
+        with self.assertRaises(ValueError):self.proof(first=stale)
+
+    def test_native_readiness_advisory_is_not_proof(self):
+        self.readiness_fixture()
+        head,raw=self.advisory_fixture(reason='NATIVE_READINESS_TIMEOUT')
+        result=q.timeout_advisory(self.commit,self.raw,self.req,self.gate,
+                                  lookup=lambda *_:head,read=lambda *_:raw)
+        self.assertEqual(result['status'],'ADVISORY_OBSERVED_NOT_HOST_PROOF')
+        self.assertFalse(result['oidc_pass'])
+        self.assertFalse(result['release_authorized'])
+        head,raw=self.advisory_fixture(reason='UNREVIEWED')
+        with self.assertRaises(ValueError):
+            q.timeout_advisory(self.commit,self.raw,self.req,self.gate,
+                               lookup=lambda *_:head,read=lambda *_:raw)
+
 if __name__=='__main__':unittest.main()
