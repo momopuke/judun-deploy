@@ -108,9 +108,7 @@ jobs:
       - uses: actions/checkout@v5
       - name: Verify release guard regression cases
         run: python3 -m unittest discover -s p3 -p 'test_direct_deploy_publish.py'
-      - name: Verify signed release channel and payload
-        run: python3 .github/scripts/verify_release.py package
-      - name: Verify production identity and all managed files
+      - name: Verify signed release and production identity and all managed files
         run: python3 .github/scripts/verify_release.py live
       - name: Read-only live source identity for next signed delta
         run: |

@@ -93,17 +93,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          persist-credentials: false
       - name: Reject any accidental edits to signed production release surfaces
         id: boundary
         shell: bash
         run: |
           python3 - <<'PY'
           import os
+          import json
+          import re
           import subprocess
-          changed = subprocess.check_output(
-              ["git", "diff", "--no-renames", "--name-only", "origin/main...HEAD"], text=True
-          ).splitlines()
+          if os.environ.get('GITHUB_EVENT_NAME') == 'pull_request':
+              with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as event_file:
+                  pr = json.load(event_file)['pull_request']
+              base, head = pr['base']['sha'], pr['head']['sha']
+              merge = os.environ['GITHUB_SHA']
+              if pr['base']['ref'] != 'main' or not all(re.fullmatch(r'[0-9a-f]{40}', sha) for sha in (base, head, merge)):
+                  raise SystemExit('RELEASE_BOUNDARY_UNEXPECTED_PR_BASE_OR_SHA')
+              actual = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+              parents = subprocess.check_output(['git', 'show', '-s', '--format=%P', 'HEAD'], text=True).split()
+              if actual != merge or parents != [base, head]:
+                  raise SystemExit('RELEASE_BOUNDARY_PR_MERGE_IDENTITY_MISMATCH')
+              changed_raw = subprocess.check_output(['git', 'diff', '--no-renames', '--name-only', '-z', base, merge, '--'], timeout=20)
+          else:
+              changed_raw = subprocess.check_output(['git', 'diff', '--no-renames', '--name-only', '-z', 'origin/main...HEAD', '--'], timeout=20)
+          changed = [os.fsdecode(name) for name in changed_raw.split(b'\0') if name]
           allowed = (
               "p0/", "p1/", "p2/", "p3/",
           )
