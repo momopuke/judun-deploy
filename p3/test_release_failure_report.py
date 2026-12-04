@@ -206,6 +206,70 @@ class FailureReportTest(unittest.TestCase):
                     self.assertIn('RELEASE_BOUNDARY_SCOPE_UNKNOWN_FULL_REGRESSION', proc.stdout)
                     self.assertNotIn('SIGNED_CHANNEL_UNCHANGED', proc.stdout)
 
+    def test_unified_premerge_boundary_still_fails_closed(self):
+        workflow = (HERE.parent / '.github/workflows/judun-p0-unified-acceptance.yml').read_text()
+        section = workflow.split('  release-boundary:', 1)[1].split('  quality:', 1)[0]
+        script = textwrap.dedent(section.split("          python3 - <<'PY'\n", 1)[1].split('          PY', 1)[0])
+        scenarios = (
+            ({'p3/fixture.py': 'ok'}, 'valid', None),
+            ({'ops/maintenance-request.json': 'new'}, 'valid', None),
+            ({'ops/maintenance-request.json': 'new', 'README.md': 'new'}, 'valid', 'MAINTENANCE_POINTER_MUST_BE_ONLY_CHANGE'),
+            ({'channel/stable.json': 'new', 'README.md': 'new'}, 'valid', 'RELEASE_BOUNDARY_FAILURE'),
+            ({'keys/new.pem': 'bad'}, 'valid', 'RELEASE_BOUNDARY_FAILURE'),
+            ({'releases/fixture.cms.b64': 'bad'}, 'valid', 'RELEASE_BOUNDARY_FAILURE'),
+            ({'.github/workflows/judun-report-entry-live.yml': 'retired'}, 'valid', 'RELEASE_BOUNDARY_FAILURE'),
+            ({'README.md': 'new'}, 'wrong_head', 'RELEASE_BOUNDARY_PR_MERGE_IDENTITY_MISMATCH'),
+            ({'README.md': 'new'}, 'wrong_merge', 'RELEASE_BOUNDARY_PR_MERGE_IDENTITY_MISMATCH'),
+            ({'README.md': 'new'}, 'wrong_base_ref', 'RELEASE_BOUNDARY_UNEXPECTED_PR_BASE_OR_SHA'),
+        )
+        for changes, case, error in scenarios:
+            with self.subTest(changes=changes, case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repo = root / 'repo'
+                repo.mkdir()
+                def git(*args):
+                    return subprocess.check_output(['git', '-C', str(repo), *args],
+                                                   text=True, stderr=subprocess.PIPE, timeout=10).strip()
+                git('init', '-q', '-b', 'main')
+                git('config', 'user.name', 'Fixture')
+                git('config', 'user.email', 'fixture@example.invalid')
+                (repo / 'README.md').write_text('old')
+                git('add', '.')
+                git('commit', '-qm', 'base')
+                base = git('rev-parse', 'HEAD')
+                git('checkout', '-qb', 'change')
+                for name, value in changes.items():
+                    path = repo / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(value)
+                git('add', '.')
+                git('commit', '-qm', 'change')
+                head = git('rev-parse', 'HEAD')
+                git('checkout', 'main')
+                git('merge', '--no-ff', '-m', 'synthetic merge', 'change')
+                merge = git('rev-parse', 'HEAD')
+                event = {'pull_request': {
+                    'base': {'sha': base, 'ref': 'other' if case == 'wrong_base_ref' else 'main'},
+                    'head': {'sha': base if case == 'wrong_head' else head},
+                }}
+                event_path = root / 'event.json'
+                event_path.write_text(__import__('json').dumps(event))
+                output = root / 'output'
+                env = dict(os.environ, GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/pull/1/merge',
+                           GITHUB_SHA=head if case == 'wrong_merge' else merge,
+                           GITHUB_EVENT_PATH=str(event_path), GITHUB_OUTPUT=str(output))
+                result = subprocess.run(['python3', '-c', script], cwd=repo, env=env,
+                                        capture_output=True, text=True, timeout=10)
+                if error is not None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('pointer_only_push=false', output.read_text())
+                    self.assertIn('SIGNED_CHANNEL_UNCHANGED True', result.stdout)
+                    self.assertIn('APPROVED_DIFF_FILES ' + str(len(changes)), result.stdout)
+
     def test_release_scope_from_one_real_git_diff(self):
         workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
         block = workflow.split('  classify-push:', 1)[1].split('  verify:', 1)[0]
