@@ -124,17 +124,13 @@ jobs:
           allowed = (
               "p0/", "p1/", "p2/", "p3/",
           )
-          tooling = {
+          exact = {
               "README.md",
               ".github/scripts/verify_release.py",
               ".github/workflows/judun-p0-unified-acceptance.yml",
               ".github/workflows/verify-v1286-live.yml",
               ".github/workflows/release-pr-gate.yml",
-              ".github/workflows/judun-report-entry-live.yml",
-              ".github/workflows/v147-company-onboarding-live.yml",
               ".github/workflows/probe-live.yml",
-              ".github/workflows/judun-report-navigation-live.yml",
-              ".github/workflows/v145-private-evidence-live.yml",
               "ops/main-release-protection.json",
               "ops/RELEASE_CONTROL.md",
               "ops/JUDUN_STAGING_ISOLATION.md",
@@ -153,33 +149,8 @@ jobs:
               "ops/bootstrap_staging_github_pull.sh",
               "ops/staging-request.json",
               "ops/maintenance-request.json",
-              "p3/maintenance_commission_verify.py",
-              "p3/test_maintenance_commission_verify.py",
-              "p3/maintenance_feature_diagnostic_bundle.b64",
               "ops/AUTOMATION_BRIDGE.md",
               ".github/workflows/automation-bridge-tests.yml",
-              "p3/direct_deploy_publish.py",
-              "p3/test_direct_deploy_publish.py",
-              "p3/release_pr_gate.py",
-              "p3/test_release_pr_gate.py",
-              "p3/staging_release.py",
-              "p3/test_staging_release.py",
-              "p3/staging_deploy_request.py",
-              "p3/test_staging_deploy_request.py",
-              "p3/staging_request_readback.py",
-              "p3/test_staging_request_readback.py",
-              "p3/staging_qa_wait.py",
-              "p3/test_staging_qa_wait.py",
-              "p3/release_postcheck.py",
-              "p3/test_release_postcheck.py",
-              "p3/release_failure_report.py",
-              "p3/test_release_failure_report.py",
-              "p3/stage_oidc_client.py",
-              "p3/test_stage_oidc_client.py",
-              "p3/feature_evidence.py",
-              "p3/feature_qa_contract.py",
-              "p3/feature_gate_policy.py",
-              "p3/test_feature_gate_policy.py",
               "ops/stage_health_oidc_gateway.py",
               "ops/test_stage_health_oidc_gateway.py",
               "ops/judun-stage-health-oidc.service",
@@ -188,8 +159,8 @@ jobs:
               "ops/test_enable_stage_oidc_https_caddy_once.py",
               "ops/oidc-verify-request.json",
               "ops/JUDUN_STAGE_OIDC_GATEWAY.md",
+              "P0_UNIFIED_README.md",
           }
-          exact = tooling | {"P0_UNIFIED_README.md"}
           forbidden = [
               name for name in changed
               if not name.startswith(allowed) and name not in exact
