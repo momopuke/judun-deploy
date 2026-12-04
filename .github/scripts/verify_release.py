@@ -55,7 +55,13 @@ def run():
         if args.mode == "dual":
             verify_dual_site(target, os.environ.get("JUDUN_STAGE_AUTH_TOKEN"))
         else:
-            print("LIVE_DEEP_VERIFY_PASS", json.dumps(verify_target_live(target)), flush=True)
+            verified = verify_target_live(target)
+            print("LIVE_DEEP_VERIFY_PASS", json.dumps(verified), flush=True)
+            # The verifier already checked both build reads, including manifest_status.
+            identity = {key: verified[key] for key in
+                        ("artifact_id", "build_instance_id", "source_tree_sha256")}
+            identity.update(version=verified["version"].removeprefix("v"), manifest_status="ok")
+            print("LIVE_SOURCE_IDENTITY", json.dumps(identity, ensure_ascii=False, sort_keys=True), flush=True)
         return 0
     except (ValueError, OSError) as exc:
         message = str(exc)
