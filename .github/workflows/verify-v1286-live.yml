@@ -3,19 +3,15 @@ name: Verify JUDUN signed release and production
 on:
   push:
     branches: [main]
+    # Unit-test-only edits run in unified offline CI; avoid cancelling an active staging QA wait.
     paths:
       - ".github/workflows/verify-v1286-live.yml"
       - ".github/scripts/verify_release.py"
       - "p3/direct_deploy_publish.py"
-      - "p3/test_direct_deploy_publish.py"
       - "p3/release_postcheck.py"
-      - "p3/test_release_postcheck.py"
       - "p3/stage_oidc_client.py"
-      - "p3/test_stage_oidc_client.py"
       - "p3/staging_qa_wait.py"
-      - "p3/test_staging_qa_wait.py"
       - "p3/release_failure_report.py"
-      - "p3/test_release_failure_report.py"
       - "channel/stable.json"
       - "channel/stable.json.sig.b64"
       - "releases/**"
