@@ -1,3 +1,7 @@
+# 居盾｜既有代理一次性初始化（非日常發布）
+
+本頁保留 2026-11-22 的初始化證據及原安全操作條件；舊版本、NEXUS 狀態與當時 HOLD 均不是現況。已啟用的原代理不得重跑 bootstrap。日常發布、完整驗收與異常恢復只依 [RELEASE_CONTROL.md](RELEASE_CONTROL.md)，現況以 [Issue #22](https://github.com/momopuke/judun-deploy/issues/22) 為準。
+
 ## 2026-11-22 公開憑證驗證與簽章器交棒
 
 使用者 VPS 一次性 bootstrap 原始回報：`bridge=READY`、12/12 PASS，`STAGE_REQUEST=NONE`，`FULL_RELEASE_GATE0=NOT_VERIFIED`。站台本機生成的 **CMS 收件公開憑證** 已按原始 PEM 位元組重新計算 SHA256：
@@ -41,11 +45,6 @@ python3 -I -B ops/automation_bridge.py --json
 - 最後確認 `judun-staging-pull.timer` enabled/active，並用原代理的 `request_commit(fetch)` 真讀回 no_request。
 - `ops/automation_bridge.py` 12 項檢查不再需要 NEXUS token；仍只判斷**必要前置**，不能將 bridge READY 當作完整發布能力。
 
-## 後續真正全自動須過的 Gate
+## 後續發布
 
-1. 原 private signer 讀到 stage 公開證書後，用原 Ed25519 簽署 immutable `staging/candidate.json` 和 CMS 加密的候選 ZIP（上 GitHub 僅限加密檔案）；同一 candidate SHA 綁定獨立 QA。
-2. 先用 GitHub protected PR 修改 `ops/staging-request.json` 指向候選完整 40 位 commit。VPS timer 使用同一**既有** signed-candidate installer 做真實原子 stage 切換；未通過不准發布正式站。
-3. 測試站既有合成案件 Basic/ProMax、四宮格、PDF、Email、金流測試模式、rollback 全 PASS 後，原發布器簽署正式 channel 三檔、protected PR 合併，原 `judun-autodeploy.timer` 安裝到正式站。
-4. 正式／測試站 build/deep/ready、正確金流模式，零 mismatch；失敗回退，完成後 1 分鐘再查。三次端到端發布與回退演練通過，才能宣告零 FinalShell 機制完成。
-
-**已知未知：**本對話不能直接執行 VPS Shell；原私有 signer / v190 4/4/PDF / signed stage candidate 仍待實機證據。程式與 PR CI PASS 不等於上線；先完成一次性 bootstrap，再補這些 Gate。
+後續 Gate、完整業務 QA、原簽章、雙站複驗、回退及正常／異常全自動實測依 [唯一現行發布作業](RELEASE_CONTROL.md)。不在本初始化手冊重列發布步驟或判定現況。完整歷史條件（含早期演練要求）保留於 [原文件固定 Git 版本](https://github.com/momopuke/judun-deploy/blob/799b5b5e0aa5256d55991e7a11b36b1352860bc7/ops/AUTOMATION_BRIDGE.md)。
