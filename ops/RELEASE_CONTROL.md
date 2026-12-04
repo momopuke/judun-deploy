@@ -20,7 +20,7 @@
 3. 原 `judun-staging-pull.timer`（每三分鐘檢查）、原 installer 及隔離快照機制自動拉取、切換或安全恢復。保留原 `judun-staging-isolated.service`、測試資料與 `test_unlock`。同候選已啟用時不重裝；過期基準、已失敗嘗試或切換中斷依原安全停止／恢復處理。取得綁定同候選的兩次健康回執。
 4. 獨立品管實測上傳、辨識確認、合理評分、Basic／ProMax 解鎖與付款權益、完整／精華報告與 PDF、Email（以實際驗收範圍為準）、資料遷移及回退。原 native QA 回執必須 PASS，精確檔數及 SHA 核對一致；v1.2.195 起原 feature policy 還要求全部既定專題測項、原簽章計畫及獨立簽章審查（按候選 source tree 綁定），包含 `vendor_markup`、`native_model_trace`、`preview_110`。若使用 V2 計畫，僅接受原簽章明定的模型路由及功能範圍。證據 READY 不等於獨立批准。
 5. 獨立 QA 通過後，由原私有簽章器產生正式三檔：`channel/stable.json`、`channel/stable.json.sig.b64`、新唯一 CMS payload。正式清單綁定 source tree、檔數及私有 QA 回執原始 SHA256。原 `p3/direct_deploy_publish.py --publish --candidate-acceptance PATH` 核對原正式基準、包及回執後開 PR；開 PR 不等於批准部署。
-6. 原 `judun/release-gate` 只執行受信 base 程式，核對確切 head、三檔、原 pin／簽章／CMS SHA、正式基準與原短效 OIDC 所讀的同候選測試站、native QA 及適用的 feature 審查。全部通過才合併；原 `judun-autodeploy.timer` 安裝正式站，原回退不變。
+6. 原 `judun/release-gate` 只執行受信 base 程式（僅取出 `p3` 工作目錄，保留完整 Git 祖先關係，所需簽章及加密包依確切 Git 物件讀取），核對確切 head、三檔、原 pin／簽章／CMS SHA、正式基準與原短效 OIDC 所讀的同候選測試站、native QA 及適用的 feature 審查。全部通過才合併；原 `judun-autodeploy.timer` 安裝正式站，原回退不變。
 7. 原 `.github/workflows/verify-v1286-live.yml` 核對正式簽章、build/deep/ready 及既有唯讀 smoke。正式與測試站身分、source tree、精確檔數、零差異、就緒完全符合清單，各自金流為 `ecpay_live`／`test_unlock`。原 `postrelease-dual-site-recheck` 初驗後等 65 秒再驗；`p3/release_postcheck.py` 只在兩次結果一致且至少間隔 60 秒時產生最終雙站證據。唯讀 smoke 不替代獨立業務 QA。
 8. 總管核對所有實際回執，將完整可解壓私有來源、候選與發布包、獨立 QA／雙站複驗／必要回退證據封存，Issue #22 回寫確切版本、SHA、結果及唯一下一步。只有完整通過才可宣告本版上線；正常發布與可安全恢復異常均實測、無需人工操作才可宣告全自動機制達標。
 
