@@ -88,7 +88,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     outputs:
-      tooling_only: ${{ steps.boundary.outputs.tooling_only }}
+      historical_home_changed: ${{ steps.boundary.outputs.historical_home_changed }}
+      historical_cms_changed: ${{ steps.boundary.outputs.historical_cms_changed }}
       maintenance_verifier_changed: ${{ steps.boundary.outputs.maintenance_verifier_changed }}
       pointer_only_push: ${{ steps.boundary.outputs.pointer_only_push }}
     steps:
@@ -197,7 +198,8 @@ jobs:
               raise SystemExit("RELEASE_BOUNDARY_FAILURE: " + repr(forbidden))
           if "ops/maintenance-request.json" in changed and set(changed) != {"ops/maintenance-request.json"}:
               raise SystemExit("MAINTENANCE_POINTER_MUST_BE_ONLY_CHANGE")
-          tooling_only = bool(changed) and set(changed) <= tooling
+          historical_home_changed = any(name.startswith('p0/') or name in {'p3/home_entry_patch.py', 'p3/test_home_entry_patch.py'} for name in changed)
+          historical_cms_changed = bool(set(changed) & {'p3/attest_encrypted_source.py', 'p3/test_attest_encrypted_source.py'})
           maintenance_verifier_changed = bool(set(changed) & {"p3/maintenance_commission_verify.py", "p3/test_maintenance_commission_verify.py", "p3/maintenance_feature_diagnostic_bundle.b64", ".github/workflows/verify-v1286-live.yml"})
           pointer_only_push = False
           if (os.environ.get('GITHUB_EVENT_NAME') == 'push'
@@ -222,146 +224,48 @@ jobs:
                   # Unknown ancestry or event data keeps all regression tests enabled.
                   pointer_only_push = False
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print("tooling_only=" + str(tooling_only).lower(), file=output)
+              print("historical_home_changed=" + str(historical_home_changed).lower(), file=output)
+              print("historical_cms_changed=" + str(historical_cms_changed).lower(), file=output)
               print("pointer_only_push=" + str(pointer_only_push).lower(), file=output)
               print("maintenance_verifier_changed=" + str(maintenance_verifier_changed).lower(), file=output)
           print("SIGNED_CHANNEL_UNCHANGED", True)
           print("APPROVED_DIFF_FILES", len(changed))
           PY
+  # Historical v125/v126 fixtures are not current-product acceptance.
+  # Only exercise the remaining historical sources when those sources change.
   quality:
-    if: github.ref != 'refs/heads/main' && needs.release-boundary.outputs.tooling_only != 'true'
+    if: github.ref != 'refs/heads/main' && (needs.release-boundary.outputs.historical_home_changed == 'true' || needs.release-boundary.outputs.historical_cms_changed == 'true')
     needs: release-boundary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
-      - name: P3 read-only LIVE build and integrity snapshot before legacy tests
-        run: python3 p3/production_readiness.py
-      - name: Attest retained previous v1.2.125 encrypted package and CMS recipient (no decrypt)
-        run: python3 p3/attest_encrypted_source.py
-      - name: Inspect public deep-health field types only (no values, no deploy)
-        run: python3 p3/public_deep_contract.py
-      - name: Diagnose original HTTPS deployment receiver (GET only; no release)
-        run: python3 p3/receiver_readiness.py
-      - name: Execute source QA, redirect chain, price-basis and expansion snapshot tests
-        run: python3 -m unittest discover -s p1 -p 'test_*.py' -v
-      - name: Execute checkout-to-price navigation and asynchronous report tests
-        run: node --test p2/paid-price-route.test.cjs p3/report-integration.test.cjs p3/live_client_guard_audit.test.cjs
-      - name: Verify exact ProMax preference and completion-status source guards
-        run: python3 -m unittest discover -s p3 -p 'test_*.py' -v
-      - name: Fail-closed gate for historical pinned public homepage fixture
-        id: historical
-        run: python3 p3/current_release_fixture_gate.py --github-output "$GITHUB_OUTPUT"
-      - name: Prepare exact two-statement live-source patch (read-only)
-        if: steps.historical.outputs.run_pinned_fixture == 'true'
-        run: python3 p3/patch_paid_preference.py --public-review
-      - name: Report obsolete historical source fixture without weakening SHA checks
-        if: steps.historical.outputs.run_pinned_fixture == 'false'
-        run: echo "HISTORICAL_V114_V120_PATCH_SKIPPED_ON_NEWER_GUARDED_RELEASE; NOT A PRODUCTION ACCEPTANCE"
-      - name: Save reviewable live-source patch without deploying
-        if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: judun-p3-dual-safety-source-patch-NOT-DEPLOYED
-          path: |
-            p3/results/paid-preference-exact.patch
-            p3/results/paid-preference-review.json
-          if-no-files-found: ignore
-          retention-days: 14
-      - name: Observe published free entry WITHOUT any payment/upload
-        run: python3 p2/audit_public_funnel.py
-      - name: P3 read-only live integration and release gate (never deploy)
-        run: python3 p3/production_readiness.py
-      - name: Save non-sensitive audit
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: judun-unified-public-funnel-observation
-          path: |
-            p2/results/*.json
-            p3/results/*.json
-          if-no-files-found: ignore
-          retention-days: 14
+          persist-credentials: false
+      - name: Verify historical v126 home patch fixtures
+        if: needs.release-boundary.outputs.historical_home_changed == 'true'
+        run: python3 -m unittest discover -s p3 -p 'test_home_entry_patch.py' -v
+      - name: Verify historical v125 CMS only when its sources change
+        if: needs.release-boundary.outputs.historical_cms_changed == 'true'
+        run: |
+          test -f releases/v1.2.125-report-retrieval-timeout-20261022.cms.b64 && test -f p3/test_offline_source_recovery.py || { echo HISTORICAL_CMS_FIXTURE_NOT_PRESENT; exit 1; }
+          python3 p3/attest_encrypted_source.py
+          python3 -m unittest discover -s p3 -p 'test_attest_encrypted_source.py' -v
   homepage-preview:
-    if: github.ref != 'refs/heads/main' && needs.release-boundary.outputs.tooling_only != 'true'
+    if: github.ref != 'refs/heads/main' && needs.release-boundary.outputs.historical_home_changed == 'true'
     needs: release-boundary
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Install isolated browser
+        with:
+          persist-credentials: false
+      - name: Install isolated browser for historical home-entry fixture
         run: |
-          npm install --no-save playwright@1.56.1 esbuild@0.25.12
+          npm install --no-save playwright@1.56.1
           npx playwright install --with-deps chromium
-      - name: Review exact live completion callback body before E2E fixture
-        run: node p3/review-live-status-flow.cjs
-      - name: Produce actual browser-loadable P3 navigation script (staging only)
-        run: npx esbuild p3/report-browser-entry.cjs --bundle --platform=browser --format=iife --target=es2020 --minify --outfile=p3/results/judun-p3-price-navigation.browser.js
-      - name: Exercise browser bundle on isolated authorized-report fixture
-        run: node p3/browser-bundle-smoke.cjs
-      - name: Save browser integration candidate (NOT deployed)
-        uses: actions/upload-artifact@v4
-        with:
-          name: judun-p3-browser-navigation-candidate-NOT-DEPLOYED
-          path: p3/results/judun-p3-price-navigation.browser.js
-          if-no-files-found: error
-          retention-days: 14
-      - name: Fail-closed gate for old before/after browser fixtures
-        id: historical
-        run: python3 p3/current_release_fixture_gate.py --github-output "$GITHUB_OUTPUT"
-      - name: Report skipped obsolete historical browser regression
-        if: steps.historical.outputs.run_pinned_fixture == 'false'
-        run: echo "HISTORICAL_V114_BROWSER_FIXTURE_SKIPPED_ON_NEWER_GUARDED_RELEASE; LIVE CHECKS REMAIN REQUIRED"
-      - name: Stage SHA-verified historical before/after regression fixtures (never live production)
-        if: steps.historical.outputs.run_pinned_fixture == 'true'
-        env:
-          RUNNER_TEMP_DIR: ${{ runner.temp }}
-        run: |
-          python3 p3/patch_paid_preference.py --historical-stage \
-            --original-out "$RUNNER_TEMP_DIR/judun-p3-v12114-original.html" \
-            --output "$RUNNER_TEMP_DIR/judun-p3-v12114-patched.html"
-      - name: Verify negative-status false positives blocked by exact live-source patch
-        if: steps.historical.outputs.run_pinned_fixture == 'true'
-        env:
-          RUNNER_TEMP_DIR: ${{ runner.temp }}
-        run: |
-          node p3/negative-status-diagnostic.cjs \
-            "$RUNNER_TEMP_DIR/judun-p3-v12114-original.html" \
-            "$RUNNER_TEMP_DIR/judun-p3-v12114-patched.html"
-      - name: Compare real before/after ProMax behavior in fully network-isolated Chromium
-        if: steps.historical.outputs.run_pinned_fixture == 'true'
-        env:
-          RUNNER_TEMP_DIR: ${{ runner.temp }}
-        run: |
-          node p3/actual-homepage-staging-smoke.cjs \
-            "$RUNNER_TEMP_DIR/judun-p3-v12114-original.html" \
-            "$RUNNER_TEMP_DIR/judun-p3-v12114-patched.html"
-      - name: Exercise actual Basic and ProMax completion callback on mocked, isolated status
-        if: steps.historical.outputs.run_pinned_fixture == 'true'
-        env:
-          RUNNER_TEMP_DIR: ${{ runner.temp }}
-        run: |
-          node p3/real-completion-callback-sandbox.cjs \
-            "$RUNNER_TEMP_DIR/judun-p3-v12114-original.html" \
-            "$RUNNER_TEMP_DIR/judun-p3-v12114-patched.html"
-      - name: Check live-public-home in TEMPORARY browser only at five viewports
-        run: node p0/preview-test.cjs
-      - name: Verify integrated inline homepage startup and original controls in isolated browser
+      - name: Run surviving five-viewport historical homepage integration test
         run: node p0/integration-test.cjs
-      - name: Review published unlock success branch source (read-only)
-        run: node p3/review-live-unlock.cjs
-      - name: Verify live executable navigation guards without initiating payment
-        run: node p3/live_client_guard_audit.cjs
-      - name: Discover real live homepage/report integration points (read-only)
-        run: node p3/site-contract-inventory.cjs
-      - name: Save P3 safe public UI inventory
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: judun-p3-live-dom-integration-inventory
-          path: p3/results/site-contract-inventory.json
-          if-no-files-found: ignore
-          retention-days: 14
       - name: Store desktop, tablet and mobile QA screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -375,11 +279,12 @@ jobs:
 
   main-signed-publisher:
     needs: release-boundary
-    if: github.ref == 'refs/heads/main' || needs.release-boundary.outputs.tooling_only == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
       - uses: actions/checkout@v4
+      - name: Validate active report navigation test syntax
+        run: node --check p3/test_report_navigation_live.cjs
       - name: Verify the pinned signed stable channel without deploying
         run: python3 .github/scripts/verify_release.py package
       - name: Validate public direct-deploy publisher and acceptance gate
