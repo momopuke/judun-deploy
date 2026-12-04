@@ -1,6 +1,10 @@
 """Offline tests for sanitized, duplicate-resistant release failure logging."""
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
+import tempfile
+import textwrap
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -88,12 +92,69 @@ class FailureReportTest(unittest.TestCase):
         classify = workflow.split('  classify-push:', 1)[1].split('  verify:', 1)[0]
         release_paths = classify.split("['git', 'diff', '--name-only', before, head, '--',", 1)[1].split('],', 1)[0]
         self.assertNotIn('feature-qa-plans', release_paths)
-        resume = workflow.split('      - name: Resume read-only QA continuation', 1)[1].split('      # A superseding tooling-only run', 1)[0]
-        self.assertIn("staging_request_changed == 'false'", resume)
-        self.assertIn("signed_release_changed == 'false'", resume)
-        self.assertIn('p3/staging_qa_wait.py "$STAGE_COMMIT" --resume', resume)
+        continuation = workflow.split('      - name: Continue to stable QA evidence', 1)[1].split('      - name: Preserve stable QA evidence', 1)[0]
+        self.assertIn("steps.stage_request.outputs.commit != ''", continuation)
+        self.assertIn("signed_release_changed == 'false'", continuation)
+        self.assertIn('STAGING_REQUEST_CHANGED: ${{ needs.classify-push.outputs.staging_request_changed }}', continuation)
+        self.assertIn('false) args+=(--resume)', continuation)
+        self.assertIn('p3/staging_qa_wait.py "${args[@]}"', continuation)
+        self.assertIn('test -s "$proof"', continuation)
+        self.assertIn("if: steps.qa_continue.outputs.ready == 'true'", workflow)
         postrelease = workflow.split('  postrelease-dual-site-recheck:', 1)[1].split('  report-failed-release:', 1)[0]
         self.assertIn("if: needs.classify-push.outputs.signed_release_changed == 'true'", postrelease)
+
+    def test_qa_continuation_receipt_scope_behavior(self):
+        workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
+        step = workflow.split('      - name: Continue to stable QA evidence', 1)[1].split('      - name: Preserve stable QA evidence', 1)[0]
+        script = textwrap.dedent(step.split('        run: |\n', 1)[1])
+        stub = '''#!/bin/bash
+set -eu
+printf '%s\\n' "$@" > "$CALLS"
+case "$MOCK_STATE" in
+  ready) echo '{}' > "$RUNNER_TEMP/judun-staging-qa-ready.json" ;;
+  empty) touch "$RUNNER_TEMP/judun-staging-qa-ready.json" ;;
+  hold) ;;
+  fail) exit 13 ;;
+  fail_with_file) echo '{}' > "$RUNNER_TEMP/judun-staging-qa-ready.json"; exit 13 ;;
+  *) exit 88 ;;
+esac
+'''
+        scenarios = (
+            ('true', 'ready', True, True),
+            ('false', 'ready', True, True),
+            ('false', 'hold', True, False),
+            ('true', 'hold', False, False),
+            ('true', 'empty', False, False),
+            ('false', 'empty', False, False),
+            ('true', 'fail', False, False),
+            ('false', 'fail', False, False),
+            ('true', 'fail_with_file', False, False),
+            ('false', 'fail_with_file', False, False),
+            ('invalid', 'ready', False, False),
+        )
+        for changed, state, success, ready in scenarios:
+            with self.subTest(changed=changed, state=state), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                binary = root / 'python3'
+                binary.write_text(stub)
+                binary.chmod(0o700)
+                calls, output = root / 'calls', root / 'output'
+                env = dict(os.environ, PATH=str(root) + ':' + os.environ['PATH'],
+                           STAGE_COMMIT=SHA, STAGING_REQUEST_CHANGED=changed,
+                           MOCK_STATE=state, RUNNER_TEMP=str(root),
+                           GITHUB_OUTPUT=str(output), CALLS=str(calls))
+                result = subprocess.run(['bash', '-c', script], env=env,
+                                        capture_output=True, timeout=5, check=False)
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                self.assertEqual(output.read_text() if output.exists() else '',
+                                 'ready=true\n' if ready else '')
+                if changed == 'invalid':
+                    self.assertFalse(calls.exists())
+                else:
+                    expected = ['-I', '-B', 'p3/staging_qa_wait.py', SHA]
+                    if changed == 'false':
+                        expected.append('--resume')
+                    self.assertEqual(calls.read_text().splitlines(), expected)
 
     def test_status_or_run_injection_fails(self):
         bad = [
