@@ -24,6 +24,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
+          # Preserve the complete commit graph; load only trusted gate code and required blobs.
+          sparse-checkout: p3
           persist-credentials: false
       - name: Validate Git objects and report against the PR head
         env:
