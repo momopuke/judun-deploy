@@ -38,10 +38,8 @@ jobs:
           printf 'synthetic-staging-only' > /tmp/judun-cms-fixture
           openssl cms -encrypt -binary -aes256 -outform DER -in /tmp/judun-cms-fixture -out /tmp/judun-cms-fixture.der ops/staging_recipient_public.pem
           test -s /tmp/judun-cms-fixture.der
-      - name: Signed CMS request installer tests
-        run: python3 -m unittest discover -s p3 -p 'test_staging_deploy_request.py' -v
-      - name: Bounded QA evidence continuation tests
-        run: python3 -m unittest discover -s p3 -p 'test_staging_qa_wait.py' -v
+      # The unified acceptance workflow runs all test_staging*.py on the same PR.
+      # Keep the bridge-specific certificate, receipt recovery and signed request checks here.
       - name: Native QA receipt recovery with original pinned modules
         run: |
           set -Eeuo pipefail
