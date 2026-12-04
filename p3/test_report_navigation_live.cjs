@@ -1,7 +1,6 @@
 'use strict';
-const assert=require('node:assert/strict'),vm=require('node:vm');
+const assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs');
 const BASE='https://judun.142-93-91-214.sslip.io',ID='00000000-0000-4000-8000-000000000000';
-async function get(path){let e;for(let i=0;i<3;i++){try{let r=await fetch(BASE+path,{signal:AbortSignal.timeout(20000),headers:{'Cache-Control':'no-cache'}});assert(r.ok,'HTTP '+r.status);return r.text()}catch(x){e=x;if(i<2)await new Promise(r=>setTimeout(r,1200))}}throw e}
 class Node{constructor(){this.innerHTML='';this.style={};this.value='';this.hidden=true;this.classList={add(){},remove(){},contains(){return false}}}addEventListener(){}scrollIntoView(){}replaceChildren(...x){this.innerHTML='';this.children=x}setAttribute(k,v){this[k]=v}querySelector(){return {focus(){},value:'',style:{},addEventListener(){},disabled:false}}}
 async function check(label,script,base,{stale=false,unauthorized=false}={}){
  const els=Object.fromEntries(['fileInput','file-list-display','home-upload-panel','submitBtn','recent-job-card','recent-job-code','homeRetrieveJobId','report-container','status-bar'].map(k=>[k,new Node()]));
@@ -50,16 +49,16 @@ async function checkReportEntry(expected, artifact, html){
  console.log('HOME_REPORT_ACCESS_GATE_PASS',html.length);
 }
 (async()=>{
- const pin=process.env.GITHUB_SHA||'main'; const channel=await (await fetch('https://raw.githubusercontent.com/momopuke/judun-deploy/'+pin+'/channel/stable.json',{signal:AbortSignal.timeout(25000)})).json(); const expected=String(channel.expected_display_version).replace(/^v/,'');
- let build;const deadline=Date.now()+540000;
- while(true){try{build=JSON.parse(await get('/health/build'));
-   if(String(build.version).replace(/^v/,'')===expected && build.artifact_id===channel.target_artifact_id)break;
- }catch(e){console.log('REPORT_NAVIGATION_HEALTH_RETRY',String(e.message||e).slice(0,140));}
- if(Date.now()>deadline)throw new Error('LIVE_SIGNED_VERSION_NOT_INSTALLED:'+expected);
- await new Promise(r=>setTimeout(r,10000));}
- console.log('LIVE_SIGNED_VERSION_INSTALLED',build.artifact_id);
- const html=await get('/');
- await checkReportEntry(expected,build.artifact_id,html);
+ // Input is the anonymous homepage already fetched by the signed probe.
+ const snapshot=JSON.parse(fs.readFileSync(0,'utf8'));
+ assert(snapshot&&typeof snapshot==='object'&&!Array.isArray(snapshot),'Verified homepage snapshot required');
+ assert.deepEqual(Object.keys(snapshot).sort(),['artifact','expected','html']);
+ const {expected,artifact,html}=snapshot;
+ assert(typeof expected==='string'&&/^\d+\.\d+\.\d+$/.test(expected),'Invalid snapshot version');
+ assert(typeof artifact==='string'&&artifact.startsWith('JUDUN-'+expected+'-'),'Invalid snapshot artifact');
+ assert(typeof html==='string'&&Buffer.byteLength(html,'utf8')>0&&Buffer.byteLength(html,'utf8')<=8000000,'Invalid snapshot homepage');
+ console.log('LIVE_SIGNED_VERSION_INSTALLED',artifact);
+ await checkReportEntry(expected,artifact,html);
  const blocks=[...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi)].map(m=>m[1]);
  const home=blocks.find(x=>x.includes('async function restoreJudunJobOnHome('));
  const base=blocks.find(x=>x.includes("const unlockSection = jobId ? sessionStorage.getItem('judun_unlock_section_' + jobId)"));
@@ -70,7 +69,5 @@ async function checkReportEntry(expected, artifact, html){
  await check('FREE',home,listener);
  await check('PAID_STALE',home,listener,{stale:true});
  await check('PASSWORD',home,listener,{unauthorized:true});
- const after=JSON.parse(await get('/health/build'));
- assert(String(after.version).replace(/^v/,'')===expected && after.artifact_id===channel.target_artifact_id,'LIVE_VERSION_CHANGED_DURING_REPORT_CHECK');
- console.log('LIVE_REPORT_NAVIGATION_ALL_PASS');
+ // The caller rechecks exact signed live identity before the final PASS marker.
 })().catch(e=>{console.error('LIVE_REPORT_NAVIGATION_FAIL',e);process.exitCode=1});
