@@ -1,7 +1,7 @@
 name: JUDUN P0 unified pre-release acceptance (never deploy)
 on:
   push:
-    paths:
+    paths: &acceptance_paths
       - "p0/**"
       - "p1/**"
       - "p2/**"
@@ -41,45 +41,7 @@ on:
       - "ops/JUDUN_STAGE_OIDC_GATEWAY.md"
       - ".github/workflows/automation-bridge-tests.yml"
   pull_request:
-    paths:
-      - "p0/**"
-      - "p1/**"
-      - "p2/**"
-      - "p3/**"
-      - "P0_UNIFIED_README.md"
-      - "README.md"
-      - ".github/scripts/verify_release.py"
-      - ".github/workflows/verify-v1286-live.yml"
-      - ".github/workflows/judun-p0-unified-acceptance.yml"
-      - ".github/workflows/release-pr-gate.yml"
-      - "ops/main-release-protection.json"
-      - "ops/RELEASE_CONTROL.md"
-      - "ops/JUDUN_STAGING_ISOLATION.md"
-      - "ops/enable_judun_staging_isolation.sh"
-      - "ops/judun-staging-isolated.service"
-      - "ops/judun-staging-legacy-guard.conf"
-      - "ops/JUDUN_CHAT_STAGING.md"
-      - "ops/judun-staging-pull.service"
-      - "ops/judun-staging-pull.timer"
-      - "ops/automation_bridge.py"
-      - "ops/staging_recipient_public.pem"
-      - "ops/test_automation_bridge.py"
-      - "ops/qa/receipt_recovery_condition.py"
-      - "ops/qa/test_receipt_recovery_condition.py"
-      - "ops/activate_existing_staging_pull.sh"
-      - "ops/bootstrap_staging_github_pull.sh"
-      - "ops/staging-request.json"
-      - "ops/maintenance-request.json"
-      - "ops/AUTOMATION_BRIDGE.md"
-      - "ops/stage_health_oidc_gateway.py"
-      - "ops/test_stage_health_oidc_gateway.py"
-      - "ops/judun-stage-health-oidc.service"
-      - "ops/bootstrap_stage_oidc_gateway.sh"
-      - "ops/enable_stage_oidc_https_caddy_once.py"
-      - "ops/test_enable_stage_oidc_https_caddy_once.py"
-      - "ops/oidc-verify-request.json"
-      - "ops/JUDUN_STAGE_OIDC_GATEWAY.md"
-      - ".github/workflows/automation-bridge-tests.yml"
+    paths: *acceptance_paths
   workflow_dispatch:
 permissions:
   contents: read
