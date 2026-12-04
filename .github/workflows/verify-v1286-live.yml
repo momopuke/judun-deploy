@@ -66,24 +66,18 @@ jobs:
               if not re.fullmatch('[0-9a-f]{40}', before) or before == '0'*40:
                   changed = True  # fail closed on an unknown push baseline
               else:
-                  filenames = subprocess.check_output(
-                      ['git', 'diff', '--name-only', before, head, '--',
-                       'channel/stable.json', 'channel/stable.json.sig.b64',
-                       'releases/', 'ops/oidc-verify-request.json'],
-                      text=True, timeout=20,
-                  ).splitlines()
-                  changed = bool(filenames)
                   all_changed = subprocess.check_output(
-                      ["git", "diff", "--no-renames", "--name-only", "-z", before, head, "--"], timeout=20
-                  )
-                  maintenance_only = not changed and all_changed == b"ops/maintenance-request.json\0"
-                  staging_changed = bool(subprocess.check_output(
-                      ['git', 'diff', '--name-only', before, head, '--',
-                       'ops/staging-request.json'], text=True, timeout=20).strip())
-                  # Trusted protected-main, event-driven request to perform a
-                  # real two-pass OIDC staging check without new signed release.
-                  # A malformed request must FAIL closed, never silently skip.
-                  if 'ops/oidc-verify-request.json' in filenames:
+                      ['git', 'diff', '--no-renames', '--name-only', '-z', before, head, '--'], timeout=20)
+                  if all_changed and not all_changed.endswith(b'\0'):
+                      raise SystemExit('POST_RELEASE_DIFF_INVALID')
+                  paths = set(all_changed.split(b'\0')) - {b''}
+                  release_paths = {b'channel/stable.json', b'channel/stable.json.sig.b64',
+                                   b'ops/oidc-verify-request.json'}
+                  changed = bool(paths & release_paths or any(p.startswith(b'releases/') for p in paths))
+                  maintenance_only = not changed and paths == {b'ops/maintenance-request.json'}
+                  staging_changed = b'ops/staging-request.json' in paths
+                  # Preserve the original validation of an explicit signed-release readback request.
+                  if b'ops/oidc-verify-request.json' in paths:
                       request = json.loads(Path('ops/oidc-verify-request.json').read_bytes())
                       stable = json.loads(Path('channel/stable.json').read_bytes())
                       if (not isinstance(request, dict)
