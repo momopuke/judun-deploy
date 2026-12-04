@@ -39,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0
+          fetch-depth: 2
           persist-credentials: false
       - name: Identify signed release publication versus tooling-only change
         id: scope
@@ -59,9 +59,17 @@ jobs:
               before, head = os.environ['BEFORE_SHA'], os.environ['HEAD_SHA']
               if not re.fullmatch('[0-9a-f]{40}', head):
                   raise SystemExit('POST_RELEASE_HEAD_SHA_INVALID')
+              if subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, timeout=10).strip() != head:
+                  raise SystemExit('POST_RELEASE_CHECKOUT_IDENTITY_MISMATCH')
               if not re.fullmatch('[0-9a-f]{40}', before) or before == '0'*40:
                   changed = True  # fail closed on an unknown push baseline
               else:
+                  # Diff the exact two event trees; normal single-merge pushes need no history fetch.
+                  if subprocess.run(['git', 'cat-file', '-e', before + '^{commit}'],
+                                    capture_output=True, timeout=10).returncode:
+                      print('POST_RELEASE_BASE_FETCH_REQUIRED', flush=True)
+                      subprocess.run(['git', 'fetch', '--no-tags', '--depth=1', 'origin', before],
+                                     check=True, timeout=45)
                   all_changed = subprocess.check_output(
                       ['git', 'diff', '--no-renames', '--name-only', '-z', before, head, '--'], timeout=20)
                   if all_changed and not all_changed.endswith(b'\0'):
