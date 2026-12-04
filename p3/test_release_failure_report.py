@@ -208,6 +208,56 @@ class FailureReportTest(unittest.TestCase):
                     self.assertIn('RELEASE_BOUNDARY_SCOPE_UNKNOWN_FULL_REGRESSION', proc.stdout)
                     self.assertNotIn('SIGNED_CHANNEL_UNCHANGED', proc.stdout)
 
+    def test_unified_main_shallow_checkout_preserves_conservative_scope(self):
+        workflow = (HERE.parent / '.github/workflows/judun-p0-unified-acceptance.yml').read_text()
+        section = workflow.split('  release-boundary:', 1)[1].split('  quality:', 1)[0]
+        self.assertIn("fetch-depth: ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && 2 || 0 }}", section)
+        script = textwrap.dedent(section.split("          python3 - <<'PY'\n", 1)[1].split('          PY', 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            origin = root / 'origin'
+            origin.mkdir()
+            def git(repo, *args):
+                return subprocess.check_output(['git', '-C', str(repo), *args],
+                                               stderr=subprocess.PIPE, text=True, timeout=10).strip()
+            git(origin, 'init', '-q')
+            git(origin, 'config', 'user.name', 'Fixture')
+            git(origin, 'config', 'user.email', 'fixture@example.invalid')
+            (origin / 'ops').mkdir()
+            pointer = origin / 'ops/staging-request.json'
+            pointer.write_text('old')
+            git(origin, 'add', '.')
+            git(origin, 'commit', '-qm', 'base')
+            base = git(origin, 'rev-parse', 'HEAD')
+            (origin / 'README.md').write_text('docs')
+            git(origin, 'add', '.')
+            git(origin, 'commit', '-qm', 'docs')
+            parent = git(origin, 'rev-parse', 'HEAD')
+            pointer.write_text('new')
+            git(origin, 'commit', '-qam', 'pointer')
+            head = git(origin, 'rev-parse', 'HEAD')
+            clone = root / 'clone'
+            git(root, 'clone', '-q', '--depth=2', origin.as_uri(), str(clone))
+            self.assertEqual(git(clone, 'rev-parse', '--is-shallow-repository'), 'true')
+            self.assertNotEqual(subprocess.run(
+                ['git', '-C', str(clone), 'cat-file', '-e', base+'^{commit}'],
+                capture_output=True, timeout=10).returncode, 0)
+            for index, (before, expected) in enumerate(((parent, True), (base, False))):
+                event_path = root / ('event-' + str(index))
+                output = root / ('output-' + str(index))
+                event_path.write_text(__import__('json').dumps({'before': before, 'after': head}))
+                env = dict(os.environ, GITHUB_EVENT_NAME='push', GITHUB_REF='refs/heads/main',
+                           GITHUB_SHA=head, GITHUB_EVENT_PATH=str(event_path), GITHUB_OUTPUT=str(output))
+                proc = subprocess.run(['python3', '-c', script], cwd=clone, env=env,
+                                      capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                flags = dict(line.split('=') for line in output.read_text().splitlines())
+                self.assertEqual(flags['pointer_only_push'], str(expected).lower())
+                self.assertEqual(flags['maintenance_verifier_changed'], str(not expected).lower())
+                self.assertIn('APPROVED_DIFF_FILES 1' if expected else
+                              'RELEASE_BOUNDARY_SCOPE_UNKNOWN_FULL_REGRESSION', proc.stdout)
+                self.assertEqual(git(clone, 'rev-parse', 'HEAD'), head)
+
     def test_unified_premerge_boundary_still_fails_closed(self):
         workflow = (HERE.parent / '.github/workflows/judun-p0-unified-acceptance.yml').read_text()
         section = workflow.split('  release-boundary:', 1)[1].split('  quality:', 1)[0]
