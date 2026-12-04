@@ -1,17 +1,12 @@
 # JUDUN signed deployment channel
 
-This repository contains deployment metadata and encrypted payloads only. The VPS accepts a release only when the channel manifest passes its pinned Ed25519 signature check, the live base artifact matches, the encrypted payload SHA256 matches, and post-deploy health/deep-SHA checks pass.
+This repository holds deployment metadata, public verification material, and encrypted release payloads. The original pinned Ed25519/CMS trust root, protected release PR, isolated staging agent, and production pull agent remain the only supported deployment route. Never put private keys, customer data, or reusable owner credentials in this repository.
 
-Do not place the payload decryption private key or the release signing private key in this repository.
+## 唯一現行發布入口
 
-## 發布與驗收
+- 日常發布依 [發布作業](ops/RELEASE_CONTROL.md)；即時版本、阻擋原因、原始回執與交接只看 [Issue #22](https://github.com/momopuke/judun-deploy/issues/22)。
+- 一份候選 → 原簽章隔離測試站 → 同候選獨立業務 QA → 原三檔正式簽章 PR → 原代理安裝 → 雙站驗收及至少一分鐘複驗 → 私有完整封存。
+- GitHub Actions 使用短效 OIDC 讀取測試站專用健康入口；不配置 Sites owner bypass 或長效測試站登入 token。原金流隔離、安全停止與回退不變。
+- 先查真實現況，不重建已驗收候選、不重啟已啟用的基礎服務。CI 綠燈、唯讀健康 PASS、簽章完成或 PR 合併都不是完整業務 QA／上線完成。
 
-1. 工程以同一份發布候選包在隔離環境實際啟動。先用上一版建立合成資料庫，讓候選版遷移後，再啟動上一版讀取同一份已遷移的資料庫並重新驗證報告、訂單及解鎖。品管另驗上傳、辨識、評分、Basic → ProMax、報告和 PDF。
-2. 新簽章清單須包含 `expected_source_tree_sha256`、`expected_managed_file_count` 及 `candidate_acceptance_sha256`。總管以 `p3/direct_deploy_publish.py --publish --candidate-acceptance PATH` 核對私有 QA 回執、測試站的同一候選包和現有正式版，才建立只含三個發布檔的 PR。執行環境沿用既有 GitHub 發布權限，透過 `JUDUN_STAGE_AUTH_TOKEN` 傳入本輪測試站擁有者授權。
-3. `judun/release-gate` 在 PR 的確切提交上回報驗簽結果、基準版本、發布檔集合及簽章承諾的品管摘要。總管只在本次提交通過後合併。原 VPS 代理安裝後，發布工具的 `--verify-published` 或 `python3 .github/scripts/verify_release.py dual` 核對兩站的版本、部署身分、原始碼樹、精確檔數、零差異、就緒與金流環境。GitHub 上既有正式站檢查執行同一個驗證器的 `live` 模式。
-4. 正式啟動或完整性驗證失敗時，使用既有回退流程，再確認上一版的身分、深度完整性與就緒。若只有測試站異常，先確認正式仍正常，再追查測試站。代理尚未套用時，查代理回執後決定下一步。
-5. 總管交付兩站網址、版本與獨立品管結果，並保存完整可解壓交付包。健康驗證、實際功能驗收與正式金流測試各自留證。
-
-正式站與舊測試服務共用應用程式路徑。請按 [發布作業](ops/RELEASE_CONTROL.md) 啟用分支規則與 [隔離測試服務](ops/JUDUN_STAGING_ISOLATION.md)。發布前先用隔離程式目錄與測試資料驗證同一候選版本、資料遷移和回退。
-
-QA 回執為 JSON，`schema` 是 `judun-candidate-acceptance-v1`。填入 `release_id`、`base_artifact_id`、`target_artifact_id`、`target_build_instance_id`、`payload_sha256`、`source_tree_sha256` 和 `managed_file_count`。在 `checks` 分別記錄 `isolated_startup`、`quote_scoring`、`basic_to_promax`、`report_pdf`、`rollback_after_migration` 的 `status` 與可供覆核的 `evidence`。全部實測通過後才填 `pass`。簽章前將回執原始位元組的 SHA256 寫入清單。私有回執與原始證據隨交付包保存。
+歷史版本、早期設定與故障分析保留在 Git 歷史；初始化或維護手冊不是每次發布必做的步驟。
