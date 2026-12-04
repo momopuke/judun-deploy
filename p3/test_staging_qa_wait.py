@@ -19,7 +19,7 @@ B={**I,'status':'ok','manifest_status':'ok',**N,**F}
 def receipt(n=PN,f=PF,**kw):
     return {'schema':'judun.staging-request-readback.v1','result':'PASS','candidate_commit':C,'first':I,'second':I,'first_at_epoch':100,'second_at_epoch':165,'observed_seconds':65,'native_qa':n,'native_qa_first':n,'native_qa_second':n,'feature_qa':f,'feature_qa_builds':[B,B] if f==F else [],**kw}
 class WaitTests(unittest.TestCase):
-    def setup_call(self,reads,results=(),initial=None,plan=P,pointers=None,limit=10):
+    def setup_call(self,reads,results=(),initial=None,plan=P,pointers=None,limit=20):
         self.t=0; self.read=Mock(side_effect=reads);self.attest=Mock(side_effect=results);self.pointer=Mock(side_effect=pointers) if pointers else Mock(return_value=C)
         def sleep(s): self.t+=s
         return w.wait(C,T,plan,initial or receipt(),pointer=self.pointer,read_build=self.read,attest=self.attest,clock=lambda:self.t,sleep=sleep,max_seconds=limit,interval=2)
@@ -102,6 +102,205 @@ class WaitTests(unittest.TestCase):
     def test_error_fails_closed(self):
         with self.assertRaises(OSError):self.setup_call([OSError('read failure')])
         self.attest.assert_not_called()
+class LatencyCadenceTests(unittest.TestCase):
+    def run_wait(self, reads, *, limit=120, read_hold=None, hold_interval=None):
+        self.t = 0
+        self.delays = []
+        self.read = Mock(side_effect=reads)
+        self.attest = Mock(return_value=receipt(N,F))
+        def sleep(seconds):
+            self.delays.append(seconds)
+            self.t += seconds
+        return w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=self.read,
+            attest=self.attest,clock=lambda:self.t,sleep=sleep,max_seconds=limit,
+            read_hold=read_hold,hold_interval=hold_interval)
+    def test_healthy_first_observation_within_15_seconds(self):
+        self.run_wait([B]); self.assertEqual(self.delays,[15]); self.attest.assert_called_once()
+    def test_transient_backoff_and_reset(self):
+        self.run_wait([URLError('temporary'),URLError('temporary'),{**B,**PN,**PF},B],limit=130)
+        self.assertEqual(self.delays,[15,30,60,15]); self.attest.assert_called_once()
+    def test_server_retry_after_respected(self):
+        self.run_wait([HTTPError('https://example.invalid',429,'throttled',{'Retry-After':'45'},None),B])
+        self.assertEqual(self.delays,[15,45]); self.attest.assert_called_once()
+    def test_retry_after_cannot_extend_wait_budget(self):
+        with self.assertRaisesRegex(TimeoutError,'TIMEOUT_HOLD'):
+            self.run_wait([HTTPError('https://example.invalid',429,'throttled',{'Retry-After':'90'},None)],limit=40)
+        self.assertEqual(self.delays,[15,25]); self.attest.assert_not_called()
+    def test_invalid_server_throttle_fails_closed(self):
+        with self.assertRaises(HTTPError):
+            self.run_wait([HTTPError('https://example.invalid',429,'throttled',{'Retry-After':'bad'},None)])
+        self.assertEqual(self.delays,[15]); self.attest.assert_not_called()
+    def test_hold_scan_separate_bounded_cadence(self):
+        scans=[]
+        def hold(live): scans.append(self.t); return None
+        pending={**B,**PN,**PF}
+        self.run_wait([pending,pending,pending,B],read_hold=hold,hold_interval=30)
+        self.assertEqual(scans,[15,45]); self.assertEqual(self.delays,[15,15,15,15]); self.attest.assert_called_once()
+
+class WallBoundaryTests(unittest.TestCase):
+    def test_real_extra_os_thread_fails_closed_before_timer_and_spawn(self):
+        import signal, threading
+        from unittest.mock import patch
+        started = threading.Event()
+        done = threading.Event()
+        def worker():
+            started.set()
+            done.wait(5)
+        t = threading.Thread(target=worker)
+        t.start()
+        try:
+            self.assertTrue(started.wait(2))
+            with patch.object(subprocess, 'Popen') as spawn:
+                with self.assertRaisesRegex(ValueError, 'SINGLE_OS_THREAD_REQUIRED_HOLD'):
+                    w.wall_call(lambda: None, 1)
+                with self.assertRaisesRegex(ValueError, 'SINGLE_OS_THREAD_REQUIRED_HOLD'):
+                    w.git_hold_refs('refs/heads/fixture/')
+                spawn.assert_not_called()
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0., 0.))
+        finally:
+            done.set()
+            t.join(2)
+        self.assertFalse(t.is_alive())
+
+    def test_preblocked_alarm_fails_closed(self):
+        import signal
+        from unittest.mock import patch
+        old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+        try:
+            with patch.object(subprocess, 'Popen') as spawn:
+                with self.assertRaisesRegex(ValueError, 'ALARM_STATE_HOLD'):
+                    w.wall_call(lambda: None, 1)
+                with self.assertRaisesRegex(ValueError, 'ALARM_STATE_HOLD'):
+                    w.git_hold_refs('refs/heads/fixture/')
+                spawn.assert_not_called()
+            self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0., 0.))
+            self.assertIn(signal.SIGALRM, signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+    def test_unverified_os_thread_inventory_fails_closed(self):
+        import signal
+        from unittest.mock import patch
+        with patch.object(w.os, 'listdir', side_effect=PermissionError):
+            with patch.object(subprocess, 'Popen') as spawn:
+                with self.assertRaisesRegex(ValueError, 'THREAD_STATE_UNVERIFIED_HOLD'):
+                    w.wall_call(lambda: None, 1)
+                with self.assertRaisesRegex(ValueError, 'THREAD_STATE_UNVERIFIED_HOLD'):
+                    w.git_hold_refs('refs/heads/fixture/')
+                spawn.assert_not_called()
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0., 0.))
+
+    def test_slow_nested_retry_cannot_swallow_wall_limit(self):
+        import signal, time
+        def slow():
+            while True:
+                try:
+                    time.sleep(1)
+                except Exception:
+                    pass
+        old = signal.getsignal(signal.SIGALRM)
+        with self.assertRaisesRegex(TimeoutError, 'WALL_LIMIT_HOLD'):
+            w.wall_call(slow, 0.05)
+        self.assertEqual(signal.getsignal(signal.SIGALRM), old)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0,0.0))
+    def test_hold_git_timeout_cleans_descendant_group(self):
+        import signal, time
+        from unittest.mock import patch
+        original = subprocess.Popen
+        with tempfile.TemporaryDirectory() as tmp:
+            pidfile = Path(tmp) / 'helper.pid'
+            child_code = ('import subprocess,sys,time; '
+                'p=subprocess.Popen([sys.executable,"-S","-c","import time; time.sleep(30)"]); '
+                'open(sys.argv[1],"w").write(str(p.pid)); time.sleep(30)')
+            def fixture(argv, **kw):
+                self.assertTrue(kw['start_new_session'])
+                self.assertEqual(argv[:3], ['git','ls-remote','--refs'])
+                proc = original([sys.executable,'-S','-c',child_code,str(pidfile)], **kw)
+                # Spawn handshake before releasing the blocked outer alarm.
+                deadline = time.monotonic()+3
+                while not pidfile.exists() and time.monotonic()<deadline:
+                    time.sleep(0.01)
+                if not pidfile.exists():
+                    os.killpg(proc.pid,signal.SIGKILL)
+                    proc.wait(timeout=2)
+                    proc.stdout.close(); proc.stderr.close()
+                    self.fail('local fixture did not start')
+                return proc
+            def helper_running(pid):
+                try:
+                    state = Path('/proc',str(pid),'stat').read_text().rsplit(') ',1)[1].split()[0]
+                    return state not in ('Z','X')
+                except FileNotFoundError:
+                    return False
+            pid = None
+            try:
+                with patch.object(subprocess,'Popen',side_effect=fixture):
+                    with self.assertRaisesRegex(TimeoutError,'WALL_LIMIT_HOLD'):
+                        w.wall_call(lambda:w.git_hold_refs('refs/heads/judun-feature-hold/fixture-'), 1)
+                pid = int(pidfile.read_text())
+                deadline = time.monotonic()+2
+                while helper_running(pid) and time.monotonic()<deadline:
+                    time.sleep(0.01)
+                self.assertFalse(helper_running(pid))
+            finally:
+                if pid is None and pidfile.exists():
+                    pid = int(pidfile.read_text())
+                if pid is not None and helper_running(pid):
+                    os.kill(pid,signal.SIGKILL)
+    def test_wall_guard_preserves_result_and_original_error(self):
+        self.assertEqual(w.wall_call(lambda: 'ok', 1), 'ok')
+        def fail():
+            raise ValueError('identity')
+        with self.assertRaisesRegex(ValueError, 'identity'):
+            w.wall_call(fail, 1)
+    def test_existing_alarm_not_overridden(self):
+        import signal
+        signal.setitimer(signal.ITIMER_REAL, 10)
+        try:
+            with self.assertRaisesRegex(ValueError, 'TIMER_BUSY'):
+                w.wall_call(lambda: None, 1)
+            self.assertGreater(signal.getitimer(signal.ITIMER_REAL)[0], 0)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    def test_late_attestation_cannot_yield_ready(self):
+        now=[0]
+        def attest():
+            now[0]+=20
+            return receipt(N,F)
+        with self.assertRaisesRegex(TimeoutError, 'TIMEOUT_HOLD'):
+            w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=lambda:B,attest=attest,
+                clock=lambda:now[0],sleep=lambda s:now.__setitem__(0,now[0]+s),max_seconds=20,interval=2)
+    def test_late_negative_scan_never_approves(self):
+        now=[0]; attest=Mock()
+        def hold(live):
+            now[0]+=20
+            return 'MODEL_TARGET_NOT_PROVEN'
+        with self.assertRaisesRegex(TimeoutError, 'TIMEOUT_HOLD'):
+            w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=lambda:{**B,**PF},attest=attest,
+                clock=lambda:now[0],sleep=lambda s:now.__setitem__(0,now[0]+s),max_seconds=20,interval=2,read_hold=hold)
+        attest.assert_not_called()
+    def test_http_date_with_server_clock_skew(self):
+        from unittest.mock import patch
+        error=HTTPError('https://example.invalid',429,'throttled',
+            {'Retry-After':'Wed, 02 Dec 2026 09:01:00 GMT','Date':'Wed, 02 Dec 2026 09:00:00 GMT'},None)
+        with patch.object(w.time,'time',return_value=9999999999):
+            self.assertEqual(w.retry_delay(error,15,1),60)
+    def test_duplicate_retry_after_fails_closed(self):
+        from email.message import Message
+        headers=Message();headers['Retry-After']='1';headers['Retry-After']='60'
+        error=HTTPError('https://example.invalid',429,'throttled',headers,None)
+        with self.assertRaises(HTTPError):
+            w.retry_delay(error,15,1)
+    def test_pending_observation_not_heartbeat_and_ready_priority(self):
+        now=[0]; observed=[]; hold=Mock(side_effect=[None])
+        reads=Mock(side_effect=[{**B,**PF},B])
+        result,_=w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=reads,attest=lambda:receipt(N,F),
+            clock=lambda:now[0],sleep=lambda s:now.__setitem__(0,now[0]+s),max_seconds=20,interval=2,
+            read_hold=hold,observe=lambda state,elapsed:observed.append((state,elapsed)))
+        self.assertEqual(result,receipt(N,F))
+        self.assertEqual(observed,[('RECEIPT_PENDING_OBSERVED',2),('RECEIPT_READY_OBSERVED',4)])
+        hold.assert_called_once()
+
 class IsolatedEntryTests(unittest.TestCase):
     def invoke(self, args, initial, build, pointer=C):
         # Exercise the real -I -B command with local-only fixtures. No secrets,

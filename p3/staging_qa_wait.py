@@ -19,7 +19,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 READY = 'EVIDENCE_READY_NOT_RELEASE_APPROVAL'
 HEX = re.compile(r'[0-9a-f]{64}\Z')
 MAX_SECONDS = 70 * 60
-POLL_SECONDS = 90
+POLL_SECONDS = 90  # maximum ordinary backoff, not the healthy cadence
+FAST_POLL_SECONDS = 15
+HOLD_SCAN_SECONDS = 30
+POINTER_WALL_SECONDS = 15
+BUILD_WALL_SECONDS = 20
+HOLD_WALL_SECONDS = 25
 
 
 def need(ok, code):
@@ -249,46 +254,173 @@ def read_any_hold(commit, target, plan_sha, live, *, list_refs, fetch, functiona
     return None
 
 
+def require_single_os_thread():
+    """The Linux wall-alarm/spawn protocol is valid only in the sole main thread."""
+    import threading
+    need(threading.current_thread() is threading.main_thread(), 'QA_WAIT_MAIN_THREAD_REQUIRED_HOLD')
+    try:
+        tids = os.listdir('/proc/self/task')
+    except OSError:
+        raise ValueError('QA_WAIT_THREAD_STATE_UNVERIFIED_HOLD') from None
+    need(tids == [str(os.getpid())] and threading.get_native_id() == os.getpid(),
+         'QA_WAIT_SINGLE_OS_THREAD_REQUIRED_HOLD')
+
+
+def require_alarm_clear():
+    import signal
+    require_single_os_thread()
+    need(signal.SIGALRM not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+         and signal.SIGALRM not in signal.sigpending(), 'QA_WAIT_ALARM_STATE_HOLD')
+
+
 def git_hold_refs(prefix):
+    import signal
     import subprocess
-    r=subprocess.run(['git','ls-remote','--refs','https://github.com/momopuke/judun-deploy.git',prefix+'*'],
-                     capture_output=True,text=True,timeout=20,check=True,
-                     env={**os.environ,'GIT_TERMINAL_PROMPT':'0'})
-    return r.stdout
+    argv = ['git','ls-remote','--refs','https://github.com/momopuke/judun-deploy.git',prefix+'*']
+    proc = None
+    # Do not allow the outer wall alarm to interrupt between spawning the
+    # isolated process group and retaining its handle for guaranteed cleanup.
+    require_alarm_clear()
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+    try:
+        try:
+            require_single_os_thread()
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, start_new_session=True, env={**os.environ,'GIT_TERMINAL_PROMPT':'0'})
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        out, err = proc.communicate(timeout=20)
+        if proc.returncode:
+            raise subprocess.CalledProcessError(proc.returncode, argv, out, err)
+        return out
+    except BaseException as exc:
+        if proc is not None:
+            # Killing only Git can leave its remote helper running. Kill its
+            # own process group, never another job or the runner's group.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            finally:
+                try:
+                    proc.wait(timeout=2)
+                finally:
+                    proc.stdout.close()
+                    proc.stderr.close()
+        if isinstance(exc, subprocess.TimeoutExpired):
+            raise TimeoutError('QA_HOLD_GIT_TIMEOUT') from None
+        raise
+
+
+class _WallLimit(BaseException):
+    """Escape nested retry handlers without changing their authentication rules."""
+
+
+def wall_call(fn, seconds):
+    """Linux CI main-thread wall guard, not a socket inactivity timeout."""
+    import signal
+    need(math.isfinite(seconds) and seconds > 0, 'QA_WAIT_WALL_BOUNDS')
+    require_alarm_clear()
+    need(signal.getitimer(signal.ITIMER_REAL) == (0.0, 0.0), 'QA_WAIT_TIMER_BUSY')
+    def expired(signum, frame):
+        raise _WallLimit()
+    old = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        try:
+            result = fn()
+            require_single_os_thread()
+            return result
+        except _WallLimit:
+            raise TimeoutError('QA_WAIT_WALL_LIMIT_HOLD') from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+def retry_delay(error, interval, transient):
+    """Bound ordinary retries; respect an explicit server Retry-After."""
+    delay = min(POLL_SECONDS, interval * (2 ** transient))
+    if isinstance(error, HTTPError) and error.headers is not None:
+        hints = error.headers.get_all('Retry-After') if hasattr(error.headers, 'get_all') else None
+        if hints is not None and len(hints) != 1:
+            raise error
+        hint = error.headers.get('Retry-After')
+        if hint is not None:
+            hint = hint.strip()
+            if re.fullmatch(r'[0-9]{1,9}', hint):
+                return max(delay, int(hint))
+            from email.utils import parsedate_to_datetime
+            try:
+                date = parsedate_to_datetime(hint)
+                if date.tzinfo is None:
+                    raise ValueError('timezone required')
+                seconds = date.timestamp() - time.time()
+                server_date = error.headers.get('Date')
+                if server_date is not None:
+                    origin = parsedate_to_datetime(server_date)
+                    if origin.tzinfo is None:
+                        raise ValueError('timezone required')
+                    seconds = max(seconds, date.timestamp() - origin.timestamp())
+                return max(delay, math.ceil(seconds))
+            except (ValueError, TypeError, OverflowError, OSError):
+                # An unparseable server throttle is not permission to retry.
+                raise error
+    return delay
 
 
 def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, clock=time.monotonic, sleep=time.sleep,
-         max_seconds=MAX_SECONDS, interval=POLL_SECONDS, read_hold=None, reuse_initial=True):
+         max_seconds=MAX_SECONDS, interval=FAST_POLL_SECONDS, read_hold=None, reuse_initial=True,
+         hold_interval=None, call=None, observe=None):
     need(type(max_seconds) is int and 0 < max_seconds <= MAX_SECONDS and
          type(interval) is int and 1 <= interval <= POLL_SECONDS, 'QA_WAIT_BOUNDS')
-    need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
+    if hold_interval is None:
+        hold_interval = interval
+    need(type(hold_interval) is int and interval <= hold_interval <= POLL_SECONDS, 'QA_WAIT_HOLD_BOUNDS')
+    started = clock()
+    deadline = started + max_seconds
+    def invoke(fn, cap):
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise TimeoutError('QA_WAIT_RECEIPT_TIMEOUT_HOLD')
+        value = call(fn, min(cap, remaining)) if call else fn()
+        if clock() >= deadline:
+            raise TimeoutError('QA_WAIT_RECEIPT_TIMEOUT_HOLD')
+        return value
+    def emit(state):
+        if observe is not None:
+            observe(state, max(0, round(clock() - started, 3)))
+    need(invoke(pointer, POINTER_WALL_SECONDS) == commit, 'QA_WAIT_SUPERSEDED')
     initial_ready = receipt_ready(initial, target, commit, plan_sha)
     if initial_ready and reuse_initial:
         return initial, 'INITIAL_RECEIPT_ALREADY_READY'
-    deadline = clock() + max_seconds
     transient = 0
+    delay = interval
+    next_hold = None
     while True:
         remaining = deadline - clock()
         if remaining <= 0:
             raise TimeoutError('QA_WAIT_RECEIPT_TIMEOUT_HOLD')
-        sleep(min(interval, remaining))
+        sleep(min(delay, remaining))
         if clock() >= deadline:
             raise TimeoutError('QA_WAIT_RECEIPT_TIMEOUT_HOLD')
         try:
-            need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
-            live = read_build()
+            need(invoke(pointer, POINTER_WALL_SECONDS) == commit, 'QA_WAIT_SUPERSEDED')
+            live = invoke(read_build, BUILD_WALL_SECONDS)
             ready = build_ready(live, target, plan_sha)
-            if not ready and read_hold is not None:
-                code = read_hold(live)
+            emit('RECEIPT_READY_OBSERVED' if ready else 'RECEIPT_PENDING_OBSERVED')
+            if not ready and read_hold is not None and (next_hold is None or clock() >= next_hold):
+                next_hold = clock() + hold_interval
+                code = invoke(lambda: read_hold(live), HOLD_WALL_SECONDS)
                 if code:
-                    need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
+                    need(invoke(pointer, POINTER_WALL_SECONDS) == commit, 'QA_WAIT_SUPERSEDED')
                     raise ValueError('QA_WAIT_TERMINAL_HOLD_' + code)
             if ready:
                 # The complete read-only two-pass attestation, including its
                 # final pointer read, shares the same bounded transport budget.
                 # A failed pass can never yield a partial approval artifact.
-                r = attest()
-                need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
+                r = invoke(attest, max_seconds)
+                need(invoke(pointer, POINTER_WALL_SECONDS) == commit, 'QA_WAIT_SUPERSEDED')
                 if receipt_ready(r, target, commit, plan_sha):
                     return r, 'FRESH_TWO_PASS_RECEIPT_READY'
                 # A changing summary is not approval; wait for the next stable one.
@@ -296,11 +428,14 @@ def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, cloc
             # Retry only read-only transport failures, not identity/auth failures.
             if isinstance(e, HTTPError) and e.code not in (429, 502, 503, 504):
                 raise
+            emit('READ_ONLY_TRANSPORT_DELAY')
             transient += 1
             if transient >= 3:
                 raise
+            delay = retry_delay(e, interval, transient)
             continue
         transient = 0
+        delay = interval
 
 
 def same_ready_evidence(initial, live, target, commit, plan_sha):
@@ -341,16 +476,16 @@ def main(commit, *, check_only=False, resume=False):
     need(not ready_path.exists(), 'QA_WAIT_OUTPUT_ALREADY_EXISTS')
     initial = json.loads(initial_path.read_bytes())
     if check_only or resume:
-        need(agent.request_commit(agent.fetch) == commit, 'QA_WAIT_SUPERSEDED')
+        need(wall_call(lambda: agent.request_commit(agent.fetch), POINTER_WALL_SECONDS) == commit, 'QA_WAIT_SUPERSEDED')
         initial_ready = receipt_ready(initial, target, commit, plan_sha)
-        live = oidc.fetch_health('/health/build', oidc.github_id_token())
+        live = wall_call(lambda: oidc.fetch_health('/health/build', oidc.github_id_token()), BUILD_WALL_SECONDS)
         live_ready = build_ready(live, target, plan_sha)
         state = 'EVIDENCE_READY' if initial_ready and live_ready and same_ready_evidence(initial, live, target, commit, plan_sha) else 'PENDING'
         if not live_ready:
-            code = read_any_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch,functional=functional)
+            code = wall_call(lambda: read_any_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch,functional=functional), HOLD_WALL_SECONDS)
             if code:
                 state = 'TERMINAL_HOLD_' + code
-        need(agent.request_commit(agent.fetch) == commit, 'QA_WAIT_SUPERSEDED')
+        need(wall_call(lambda: agent.request_commit(agent.fetch), POINTER_WALL_SECONDS) == commit, 'QA_WAIT_SUPERSEDED')
         print('QA_WAIT_PREFLIGHT_PASS_NOT_RELEASE_APPROVAL', state, flush=True)
         if check_only or state.startswith('TERMINAL_HOLD_'):
             return
@@ -369,7 +504,8 @@ def main(commit, *, check_only=False, resume=False):
         read_build=lambda: oidc.fetch_health('/health/build', oidc.github_id_token()),
         attest=attest,
         read_hold=lambda live: read_any_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch,functional=functional),
-        reuse_initial=not resume)
+        reuse_initial=not resume, hold_interval=HOLD_SCAN_SECONDS, call=wall_call,
+        observe=lambda state, elapsed: print('QA_WAIT_OBSERVATION_NOT_HOST_HEARTBEAT', state, elapsed, flush=True))
     with ready_path.open('x', encoding='utf-8') as output:
         output.write(json.dumps(result, sort_keys=True) + '\n')
     print('QA_WAIT_RECEIPT_READY_NOT_RELEASE_APPROVAL', reason, flush=True)
