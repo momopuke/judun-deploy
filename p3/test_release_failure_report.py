@@ -337,6 +337,68 @@ class FailureReportTest(unittest.TestCase):
                                    ('signed_release_changed', 'staging_request_changed', 'maintenance_only'))
                     self.assertEqual(actual, expected)
 
+    def test_release_scope_shallow_checkout_fetches_only_exact_missing_base(self):
+        workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
+        block = workflow.split('  classify-push:', 1)[1].split('  verify:', 1)[0]
+        self.assertIn('fetch-depth: 2', block)
+        script = textwrap.dedent(block.split("          python3 - <<'PY'\n", 1)[1].split('          PY', 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / 'repo'
+            repo.mkdir()
+
+            def git(cwd, *args):
+                return subprocess.check_output(['git', '-C', str(cwd), *args],
+                                               stderr=subprocess.PIPE, text=True, timeout=10).strip()
+
+            git(repo, 'init', '-q')
+            git(repo, 'config', 'user.name', 'Fixture')
+            git(repo, 'config', 'user.email', 'fixture@example.invalid')
+            (repo / 'channel').mkdir()
+            (repo / 'channel/stable.json').write_text('base')
+            git(repo, 'add', '.')
+            git(repo, 'commit', '-qm', 'base')
+            base = git(repo, 'rev-parse', 'HEAD')
+            (repo / 'channel/stable.json').write_text('signed change')
+            git(repo, 'commit', '-qam', 'signed change')
+            parent = git(repo, 'rev-parse', 'HEAD')
+            (repo / 'README.md').write_text('docs')
+            git(repo, 'add', '.')
+            git(repo, 'commit', '-qm', 'tip')
+            head = git(repo, 'rev-parse', 'HEAD')
+            scenarios = (
+                (parent, head, False, False),
+                (base, head, True, True),
+                ('0' * 40, head, False, True),
+                ('f' * 40, head, True, None),
+                (parent, base, False, None),
+            )
+            for index, (before, event_head, fetch, expected) in enumerate(scenarios):
+                with self.subTest(index=index):
+                    clone = root / ('clone-' + str(index))
+                    subprocess.run(['git', 'clone', '-q', '--depth=2', repo.as_uri(), str(clone)],
+                                   check=True, capture_output=True, timeout=10)
+                    self.assertEqual(git(clone, 'rev-parse', '--is-shallow-repository'), 'true')
+                    self.assertNotEqual(subprocess.run(
+                        ['git', '-C', str(clone), 'cat-file', '-e', base + '^{commit}'],
+                        capture_output=True, timeout=10).returncode, 0)
+                    output = root / ('output-' + str(index))
+                    env = dict(os.environ, EVENT_KIND='push', BEFORE_SHA=before,
+                               HEAD_SHA=event_head, GITHUB_OUTPUT=str(output))
+                    run = subprocess.run(['python3', '-c', script], cwd=clone, env=env,
+                                         capture_output=True, timeout=50, check=False)
+                    self.assertEqual(b'POST_RELEASE_BASE_FETCH_REQUIRED' in run.stdout, fetch)
+                    self.assertEqual(git(clone, 'rev-parse', 'HEAD'), head)
+                    if expected is None:
+                        self.assertNotEqual(run.returncode, 0)
+                        self.assertFalse(output.exists())
+                    else:
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        values = dict(line.split('=') for line in output.read_text().splitlines())
+                        self.assertEqual(values['signed_release_changed'], str(expected).lower())
+                        self.assertEqual(values['staging_request_changed'], 'false')
+                        self.assertEqual(values['maintenance_only'], 'false')
+
     def test_qa_continuation_receipt_scope_behavior(self):
         workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
         step = workflow.split('      - name: Continue to stable QA evidence', 1)[1].split('      - name: Preserve stable QA evidence', 1)[0]
