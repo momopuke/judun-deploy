@@ -208,6 +208,68 @@ class FailureReportTest(unittest.TestCase):
                     self.assertIn('RELEASE_BOUNDARY_SCOPE_UNKNOWN_FULL_REGRESSION', proc.stdout)
                     self.assertNotIn('SIGNED_CHANNEL_UNCHANGED', proc.stdout)
 
+    def test_unified_main_shallow_scope_preserves_ancestry(self):
+        workflow = (HERE.parent / '.github/workflows/judun-p0-unified-acceptance.yml').read_text()
+        section = workflow.split('  release-boundary:', 1)[1].split('  quality:', 1)[0]
+        self.assertIn("github.ref == 'refs/heads/main') && 2 || 0", section)
+        script = textwrap.dedent(section.split("          python3 - <<'PY'\n", 1)[1].split('          PY', 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / 'repo'
+            repo.mkdir()
+            def git(cwd, *args):
+                return subprocess.check_output(['git', '-C', str(cwd), *args],
+                                               stderr=subprocess.PIPE, text=True, timeout=10).strip()
+            git(repo, 'init', '-q', '-b', 'main')
+            git(repo, 'config', 'user.name', 'Fixture')
+            git(repo, 'config', 'user.email', 'fixture@example.invalid')
+            (repo / 'ops').mkdir()
+            pointer = repo / 'ops/staging-request.json'
+            pointer.write_text('old')
+            git(repo, 'add', '.')
+            git(repo, 'commit', '-qm', 'base')
+            base = git(repo, 'rev-parse', 'HEAD')
+            git(repo, 'checkout', '-qb', 'other')
+            git(repo, 'commit', '--allow-empty', '-qm', 'nonancestor')
+            nonancestor = git(repo, 'rev-parse', 'HEAD')
+            git(repo, 'checkout', 'main')
+            (repo / 'README.md').write_text('docs')
+            git(repo, 'add', '.')
+            git(repo, 'commit', '-qm', 'docs')
+            parent = git(repo, 'rev-parse', 'HEAD')
+            pointer.write_text('new')
+            git(repo, 'commit', '-qam', 'pointer')
+            head = git(repo, 'rev-parse', 'HEAD')
+            cases = (
+                (parent, head, False, True, False, False),
+                (base, head, True, False, False, False),
+                (nonancestor, head, True, False, True, False),
+                ('0'*40, head, False, False, True, False),
+                (base, parent, False, False, True, False),
+                (base, head, True, False, True, True),
+            )
+            for i, (before, after, fetch, pointer_only, unknown, broken_remote) in enumerate(cases):
+                with self.subTest(i=i):
+                    clone = root / ('clone-' + str(i))
+                    git(root, 'clone', '-q', '--depth=2', repo.as_uri(), str(clone))
+                    self.assertEqual(git(clone, 'rev-parse', '--is-shallow-repository'), 'true')
+                    if broken_remote:
+                        git(clone, 'remote', 'set-url', 'origin', (root / 'missing').as_uri())
+                    event = root / ('event-' + str(i))
+                    event.write_text(__import__('json').dumps({'before': before, 'after': after}))
+                    output = root / ('output-' + str(i))
+                    env = dict(os.environ, GITHUB_EVENT_NAME='push', GITHUB_REF='refs/heads/main',
+                               GITHUB_SHA=head, GITHUB_EVENT_PATH=str(event), GITHUB_OUTPUT=str(output))
+                    run = subprocess.run(['python3', '-c', script], cwd=clone, env=env,
+                                         capture_output=True, text=True, timeout=75)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual('RELEASE_BOUNDARY_HISTORY_FETCH_REQUIRED' in run.stdout, fetch)
+                    self.assertEqual('RELEASE_BOUNDARY_SCOPE_UNKNOWN_FULL_REGRESSION' in run.stdout, unknown)
+                    flags = dict(line.split('=') for line in output.read_text().splitlines())
+                    self.assertEqual(flags['pointer_only_push'], str(pointer_only).lower())
+                    self.assertEqual(flags['maintenance_verifier_changed'], str(unknown).lower())
+                    self.assertEqual(git(clone, 'rev-parse', 'HEAD'), head)
+
     def test_unified_premerge_boundary_still_fails_closed(self):
         workflow = (HERE.parent / '.github/workflows/judun-p0-unified-acceptance.yml').read_text()
         section = workflow.split('  release-boundary:', 1)[1].split('  quality:', 1)[0]

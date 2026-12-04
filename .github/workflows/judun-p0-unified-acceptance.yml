@@ -58,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && 2 || 0 }}
           persist-credentials: false
       - name: Reject any accidental edits to signed production release surfaces
         id: boundary
@@ -74,6 +74,20 @@ jobs:
           trusted_main = main_ref and event_kind in ('push', 'workflow_dispatch')
           scope_known = True
           pointer_only_push = False
+
+          def known_ancestor(before, head):
+              command = ['git', 'merge-base', '--is-ancestor', before, head]
+              if subprocess.run(command, capture_output=True, timeout=20).returncode == 0:
+                  return True
+              if subprocess.check_output(['git', 'rev-parse', '--is-shallow-repository'],
+                                         text=True, timeout=10).strip() == 'true':
+                  # Only unusual multi-commit pushes need more history. Fetch the exact head.
+                  print('RELEASE_BOUNDARY_HISTORY_FETCH_REQUIRED', flush=True)
+                  subprocess.run(['git', 'fetch', '--no-tags', '--unshallow', 'origin', head],
+                                 check=True, timeout=60, env=dict(os.environ, GIT_TERMINAL_PROMPT='0'))
+                  return subprocess.run(command, capture_output=True, timeout=20).returncode == 0
+              return False
+
           if event_kind == 'pull_request':
               with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as event_file:
                   pr = json.load(event_file)['pull_request']
@@ -102,8 +116,7 @@ jobs:
                               and before != '0'*40 and before != head
                               and head == os.environ.get('GITHUB_SHA')
                               and subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, timeout=20).strip() == head
-                              and subprocess.run(['git', 'merge-base', '--is-ancestor', before, head],
-                                                 capture_output=True, timeout=20).returncode == 0):
+                              and known_ancestor(before, head)):
                           changed_raw = subprocess.check_output(
                               ['git', 'diff', '--no-renames', '--name-only', '-z', before, head, '--'], timeout=20)
                           scope_known = not changed_raw or changed_raw.endswith(b'\0')
