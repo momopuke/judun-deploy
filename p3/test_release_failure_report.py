@@ -110,7 +110,9 @@ class FailureReportTest(unittest.TestCase):
         unified = (root / 'judun-p0-unified-acceptance.yml').read_text()
         live_paths = live.split('  workflow_dispatch:', 1)[0]
         unified_paths = unified.split('  workflow_dispatch:', 1)[0]
-        self.assertEqual(unified_paths.count('      - "p3/**"\n'), 2)
+        self.assertEqual(unified_paths.count('      - "p3/**"\n'), 1)
+        self.assertIn('  push:\n    paths: &acceptance_paths\n', unified_paths)
+        self.assertIn('  pull_request:\n    paths: *acceptance_paths\n', unified_paths)
         publisher = unified.split('  main-signed-publisher:', 1)[1]
         for name in ('test_direct_deploy_publish.py', 'test_release_postcheck.py',
                      'test_stage_oidc_client.py', 'test_staging_qa_wait.py',
