@@ -58,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          fetch-depth: ${{ (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && 2 || 0 }}
           persist-credentials: false
       - name: Reject any accidental edits to signed production release surfaces
         id: boundary
