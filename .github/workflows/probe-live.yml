@@ -1,9 +1,10 @@
-name: Verify JUDUN homepage, company entry, privacy and site health
+name: Verify JUDUN homepage, reports, company entry, privacy and site health
 on:
   push:
     branches: [main]
     paths:
       - ".github/workflows/probe-live.yml"
+      - "p3/test_report_navigation_live.cjs"
       - "channel/stable.json"
       - "channel/stable.json.sig.b64"
   workflow_dispatch:
@@ -13,17 +14,20 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify signed live identity, homepage, company entry and privacy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Verify signed live identity, homepage, reports, company entry and privacy
         shell: bash
         run: |
-          python3 - <<'PY'
-          import json, sys, time, urllib.error, urllib.request, urllib.parse
+          python3 -u - <<'PY'
+          import json, subprocess, sys, time, urllib.error, urllib.request, urllib.parse
           from html.parser import HTMLParser
           sys.path.insert(0, '.github/scripts')
           from verify_release import verify_package, verify_target_live
@@ -119,7 +123,12 @@ jobs:
           excluded = json.loads(raw)
           assert excluded.get('remaining_cases') == 0, 'Excluded cases remain'
           assert excluded.get('remaining_records') == 0, 'Excluded records remain'
+          # Reuse this verified anonymous homepage; do not refetch it or wait for the same release again.
+          subprocess.run(['node', 'p3/test_report_navigation_live.cjs'],
+                         input=json.dumps({'expected': version, 'artifact': artifact, 'html': homepage}, ensure_ascii=False),
+                         encoding='utf-8', check=True, timeout=100)
           _, tree = expected_target_integrity(target)
           check_target_build(live_get('/health/build'), target, tree, 'ecpay_live')
+          print('LIVE_REPORT_NAVIGATION_ALL_PASS')
           print('APPROVED_HOME_LIVE_GUARD_PASS', json.dumps({'version': version, 'artifact_id': artifact, 'files_verified': count, 'source_exclusion_cases': 0, 'source_exclusion_records': 0, 'status': 'approved design and routing smoke check'}, ensure_ascii=False))
           PY
