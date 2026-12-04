@@ -1,4 +1,4 @@
-name: JUDUN report navigation live regression
+name: JUDUN report navigation and legacy entry live regression
 on:
   push:
     branches: [main]
@@ -18,5 +18,5 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Check production report rendering, stale unlock state and password gate
+      - name: Check legacy redirects, report rendering, stale unlock state and password gate
         run: node p3/test_report_navigation_live.cjs
