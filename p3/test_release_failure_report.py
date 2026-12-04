@@ -337,6 +337,63 @@ class FailureReportTest(unittest.TestCase):
                                    ('signed_release_changed', 'staging_request_changed', 'maintenance_only'))
                     self.assertEqual(actual, expected)
 
+    def test_release_scope_shallow_exact_baseline(self):
+        workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
+        block = workflow.split('  classify-push:', 1)[1].split('  verify:', 1)[0]
+        self.assertIn('fetch-depth: 1', block)
+        script = textwrap.dedent(block.split("          python3 - <<'PY'\n", 1)[1].split('          PY', 1)[0])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            origin = root / 'origin'
+            origin.mkdir()
+            def git(repo, *args):
+                return subprocess.check_output(['git', '-C', str(repo), *args],
+                                               stderr=subprocess.PIPE, text=True, timeout=15).strip()
+            git(origin, 'init', '-q')
+            git(origin, 'config', 'user.name', 'Fixture')
+            git(origin, 'config', 'user.email', 'fixture@example.invalid')
+            (origin / 'ops').mkdir()
+            pointer = origin / 'ops/staging-request.json'
+            pointer.write_text('old')
+            git(origin, 'add', '.')
+            git(origin, 'commit', '-qm', 'baseline')
+            before = git(origin, 'rev-parse', 'HEAD')
+            pointer.write_text('new')
+            git(origin, 'commit', '-qam', 'pointer')
+            (origin / 'README.md').write_text('docs')
+            git(origin, 'add', '.')
+            git(origin, 'commit', '-qm', 'second push commit')
+            head = git(origin, 'rev-parse', 'HEAD')
+            for label, baseline, expected_head, expected in (
+                ('exact multi-commit', before, head, (False, True, False)),
+                ('unknown baseline', '0'*40, head, (True, False, False)),
+                ('missing baseline', 'f'*40, head, None),
+                ('wrong checkout', before, 'e'*40, None),
+            ):
+                with self.subTest(label=label):
+                    clone = root / label.replace(' ', '-')
+                    git(root, 'clone', '-q', '--depth=1', origin.as_uri(), str(clone))
+                    self.assertEqual(git(clone, 'rev-parse', '--is-shallow-repository'), 'true')
+                    self.assertNotEqual(subprocess.run(
+                        ['git', '-C', str(clone), 'cat-file', '-e', before+'^{commit}'],
+                        capture_output=True, timeout=10).returncode, 0)
+                    output = clone / 'output'
+                    env = dict(os.environ, EVENT_KIND='push', BEFORE_SHA=baseline,
+                               HEAD_SHA=expected_head, GITHUB_OUTPUT=str(output))
+                    run = subprocess.run(['python3', '-c', script], cwd=clone, env=env,
+                                         capture_output=True, timeout=75, check=False)
+                    if expected is None:
+                        self.assertNotEqual(run.returncode, 0)
+                        self.assertFalse(output.exists())
+                    else:
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        values = dict(line.split('=') for line in output.read_text().splitlines())
+                        self.assertEqual(tuple(values[k] == 'true' for k in
+                            ('signed_release_changed', 'staging_request_changed', 'maintenance_only')), expected)
+                        if baseline == before:
+                            self.assertEqual(git(clone, 'rev-parse', before+'^{commit}'), before)
+                            self.assertEqual(git(clone, 'rev-parse', 'HEAD'), head)
+
     def test_qa_continuation_receipt_scope_behavior(self):
         workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
         step = workflow.split('      - name: Continue to stable QA evidence', 1)[1].split('      - name: Preserve stable QA evidence', 1)[0]
