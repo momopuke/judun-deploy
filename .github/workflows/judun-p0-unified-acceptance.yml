@@ -58,7 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          fetch-depth: ${{ github.event_name != 'workflow_dispatch' && 2 || 0 }}
           persist-credentials: false
       - name: Reject any accidental edits to signed production release surfaces
         id: boundary
@@ -101,12 +101,22 @@ jobs:
                               and re.fullmatch(r'[0-9a-f]{40}', head)
                               and before != '0'*40 and before != head
                               and head == os.environ.get('GITHUB_SHA')
-                              and subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, timeout=20).strip() == head
-                              and subprocess.run(['git', 'merge-base', '--is-ancestor', before, head],
-                                                 capture_output=True, timeout=20).returncode == 0):
-                          changed_raw = subprocess.check_output(
-                              ['git', 'diff', '--no-renames', '--name-only', '-z', before, head, '--'], timeout=20)
-                          scope_known = not changed_raw or changed_raw.endswith(b'\0')
+                              and subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, timeout=20).strip() == head):
+                          ancestor = subprocess.run(['git', 'merge-base', '--is-ancestor', before, head],
+                                                    capture_output=True, timeout=20)
+                          # Normal squash pushes already include both commits. Only deepen
+                          # the exact checked-out head when the shallow graph is insufficient.
+                          if ancestor.returncode and subprocess.check_output(
+                                  ['git', 'rev-parse', '--is-shallow-repository'], text=True, timeout=10).strip() == 'true':
+                              print('RELEASE_BOUNDARY_ANCESTRY_FETCH_REQUIRED', flush=True)
+                              subprocess.run(['git', 'fetch', '--no-tags', '--unshallow', 'origin', head],
+                                             check=True, timeout=45)
+                              ancestor = subprocess.run(['git', 'merge-base', '--is-ancestor', before, head],
+                                                        capture_output=True, timeout=20)
+                          if ancestor.returncode == 0:
+                              changed_raw = subprocess.check_output(
+                                  ['git', 'diff', '--no-renames', '--name-only', '-z', before, head, '--'], timeout=20)
+                              scope_known = not changed_raw or changed_raw.endswith(b'\0')
                   except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
                       pass
               pointer_only_push = scope_known and changed_raw in (
