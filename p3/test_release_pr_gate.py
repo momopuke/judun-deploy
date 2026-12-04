@@ -218,6 +218,75 @@ class ReleasePullRequestGateTests(TestCase):
             ), "non-release PR")
         stage.assert_not_called()
 
+    def test_partial_trusted_checkout_keeps_full_graph_and_signed_object_checks(self):
+        workflow = (Path(__file__).resolve().parent.parent / '.github/workflows/release-pr-gate.yml').read_text()
+        self.assertIn('fetch-depth: 0\n', workflow)
+        self.assertIn('sparse-checkout: p3\n', workflow)
+        self.assertIn('persist-credentials: false\n', workflow)
+        self.write('p3/trusted.py', b'trusted base')
+        fork = self.commit('Trusted base')
+        gate.git('checkout', '-qb', 'candidate', fork)
+        metadata = self.release(191)
+        head = self.commit('Signed candidate')
+        gate.git('update-ref', 'refs/pull/24/head', head)
+        gate.git('checkout', 'main')
+        self.write('README.md', b'Concurrent unrelated main change')
+        base = self.commit('Docs')
+        # Local disposable remote only: exercise the same Git partial-clone transport.
+        gate.git('config', 'uploadpack.allowFilter', 'true')
+        gate.git('config', 'uploadpack.allowAnySHA1InWant', 'true')
+        clone = self.directory / 'trusted'
+        clone.mkdir()
+        os.chdir(clone)
+        gate.git('init', '-q')
+        gate.git('remote', 'add', 'origin', self.repo.as_uri())
+        gate.git('fetch', '--filter=blob:none', '--no-tags', 'origin',
+                 '+refs/heads/main:refs/remotes/origin/main')
+        gate.git('sparse-checkout', 'set', 'p3')
+        gate.git('checkout', '--detach', base)
+        self.assertEqual(gate.git('rev-parse', '--is-shallow-repository').strip(), b'false')
+        self.assertEqual(gate.git('config', '--get', 'remote.origin.partialclonefilter').strip(), b'blob:none')
+        self.assertEqual((clone / 'p3/trusted.py').read_bytes(), b'trusted base')
+        for path in ('channel', 'keys', 'releases'):
+            self.assertFalse((clone / path).exists())
+        event = self.directory / 'partial-event.json'
+
+        def verify_event(commit):
+            event.write_text(json.dumps({'pull_request': {
+                'number': 24,
+                'head': {'sha': commit, 'repo': {'full_name': gate.release.REPO}},
+                'base': {'ref': 'main'},
+            }}))
+            proof = {'native_qa_status': 'PASS', 'native_qa_receipt_sha256': 'a' * 64,
+                     'native_qa_file_count': 98}
+            with (
+                mock.patch.dict(os.environ, {'GITHUB_EVENT_PATH': str(event),
+                                            'GITHUB_REPOSITORY': gate.release.REPO,
+                                            'GITHUB_RUN_ID': '1234',
+                                            'GITHUB_TOKEN': 'synthetic-workflow-token'}),
+                mock.patch.object(gate.release, 'github') as status,
+                mock.patch.object(gate.release, 'verify_target_live'),
+                mock.patch.object(gate.oidc, 'verify_candidate', return_value={'native_qa': proof}) as stage,
+                mock.patch('builtins.print'),
+            ):
+                result = gate.run()
+            states = [call.args[3]['state'] for call in status.call_args_list]
+            self.assertTrue(all(call.args[1] == '/statuses/' + commit for call in status.call_args_list))
+            self.assertEqual(gate.git('rev-parse', 'HEAD').decode().strip(), base)
+            for path in ('channel', 'keys', 'releases'):
+                self.assertFalse((clone / path).exists())
+            return result, states, stage.call_count
+
+        self.assertEqual(verify_event(head), (0, ['pending', 'success'], 1))
+        self.assertEqual(gate.git('merge-base', base, head).decode().strip(), fork)
+        os.chdir(self.repo)
+        gate.git('checkout', 'candidate')
+        self.write(metadata['payload_path'], base64.b64encode(b'tampered payload'))
+        bad = self.commit('Tampered candidate')
+        gate.git('update-ref', 'refs/pull/24/head', bad)
+        os.chdir(clone)
+        self.assertEqual(verify_event(bad), (1, ['pending', 'failure'], 0))
+
     def test_workflow_reports_on_event_head_and_rejects_newer_push(self):
         gate.git("checkout", "-qb", "candidate", self.base)
         self.write("README.md", b"Unrelated documentation")
