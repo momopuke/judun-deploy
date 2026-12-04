@@ -104,6 +104,32 @@ class FailureReportTest(unittest.TestCase):
         postrelease = workflow.split('  postrelease-dual-site-recheck:', 1)[1].split('  report-failed-release:', 1)[0]
         self.assertIn("if: needs.classify-push.outputs.signed_release_changed == 'true'", postrelease)
 
+    def test_unit_test_edits_use_offline_ci_without_live_readback(self):
+        root = HERE.parent / '.github/workflows'
+        live = (root / 'verify-v1286-live.yml').read_text()
+        unified = (root / 'judun-p0-unified-acceptance.yml').read_text()
+        live_paths = live.split('  workflow_dispatch:', 1)[0]
+        unified_paths = unified.split('  workflow_dispatch:', 1)[0]
+        self.assertEqual(unified_paths.count('      - "p3/**"\n'), 2)
+        publisher = unified.split('  main-signed-publisher:', 1)[1]
+        for name in ('test_direct_deploy_publish.py', 'test_release_postcheck.py',
+                     'test_stage_oidc_client.py', 'test_staging_qa_wait.py',
+                     'test_release_failure_report.py'):
+            with self.subTest(name=name):
+                self.assertNotIn('      - "p3/' + name + '"\n', live_paths)
+                pattern = 'test_staging*.py' if name == 'test_staging_qa_wait.py' else name
+                self.assertIn("unittest discover -s p3 -p '" + pattern + "'", publisher)
+        for path in ('.github/workflows/verify-v1286-live.yml',
+                     '.github/scripts/verify_release.py', 'p3/direct_deploy_publish.py',
+                     'p3/release_postcheck.py', 'p3/stage_oidc_client.py',
+                     'p3/staging_qa_wait.py', 'p3/release_failure_report.py',
+                     'channel/stable.json', 'channel/stable.json.sig.b64', 'releases/**',
+                     'ops/oidc-verify-request.json', 'ops/staging-request.json',
+                     'ops/feature-qa-plans/**', 'ops/maintenance-request.json'):
+            self.assertIn('      - "' + path + '"\n', live_paths)
+        self.assertIn('  workflow_dispatch:', live)
+        self.assertIn('test_staging_qa_wait.py', live.split('jobs:', 1)[1])
+
     def test_unified_scope_uses_protected_push_event(self):
         workflow = (HERE.parent / '.github/workflows/judun-p0-unified-acceptance.yml').read_text()
         section = workflow.split('  release-boundary:', 1)[1].split('  quality:', 1)[0]
