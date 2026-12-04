@@ -1,0 +1,13 @@
+{
+  "schema": "judun.staging-deploy.v1",
+  "base_snapshot": "JUDUN-1.2.203-QUOTE-EVIDENCE-CONSISTENCY-20261203-9a6ea9ec57cfeed898ff904fb98e6c4809050517f1ce408e80b6e881d0e7299d",
+  "target": {
+    "version": "1.2.204",
+    "artifact_id": "JUDUN-1.2.204-CONFIRMED-SOURCE-PAID-READABILITY-20261204",
+    "build_instance_id": "1.2.204-CONFIRMED-SOURCE-PAID-READABILITY-20261204",
+    "source_tree_sha256": "086894300bd7974ae1504808ca1d0e892ab1e0b27c628e7fe8397db4c2444bfc",
+    "file_count": 98
+  },
+  "cms_sha256": "d96bdf17b74c5ea8c0460052761294c127fa323f6c86a020984f6248b7641adf",
+  "zip_sha256": "60edbef8071dde1e95dc22b7985d3d394939e2e21d9f4e1423e8fbe3972a75b6"
+}
