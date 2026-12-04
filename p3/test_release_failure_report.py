@@ -90,8 +90,9 @@ class FailureReportTest(unittest.TestCase):
         self.assertIn('branches: [main]', trigger)
         self.assertIn('      - "ops/feature-qa-plans/**"\n', trigger)
         classify = workflow.split('  classify-push:', 1)[1].split('  verify:', 1)[0]
-        release_paths = classify.split("['git', 'diff', '--name-only', before, head, '--',", 1)[1].split('],', 1)[0]
+        release_paths = classify.split('release_paths = {', 1)[1].split('}', 1)[0]
         self.assertNotIn('feature-qa-plans', release_paths)
+        self.assertEqual(classify.count("'git', 'diff'"), 1)
         continuation = workflow.split('      - name: Continue to stable QA evidence', 1)[1].split('      - name: Preserve stable QA evidence', 1)[0]
         self.assertIn("steps.stage_request.outputs.commit != ''", continuation)
         self.assertIn("signed_release_changed == 'false'", continuation)
@@ -102,6 +103,71 @@ class FailureReportTest(unittest.TestCase):
         self.assertIn("if: steps.qa_continue.outputs.ready == 'true'", workflow)
         postrelease = workflow.split('  postrelease-dual-site-recheck:', 1)[1].split('  report-failed-release:', 1)[0]
         self.assertIn("if: needs.classify-push.outputs.signed_release_changed == 'true'", postrelease)
+
+    def test_release_scope_from_one_real_git_diff(self):
+        workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
+        block = workflow.split('  classify-push:', 1)[1].split('  verify:', 1)[0]
+        script = textwrap.dedent(block.split("          python3 - <<'PY'\n", 1)[1].split('          PY', 1)[0])
+        request = '{"schema":"judun.oidc-stage-health-request.v1","release_id":"fixture","nonce":"aaaaaaaaaaaaaaaa"}'
+        initial = {'README.md': 'old', 'channel/stable.json': '{"release_id":"fixture"}',
+                   'channel/stable.json.sig.b64': 'old', 'releases/old.cms.b64': 'old',
+                   'ops/staging-request.json': 'old', 'ops/maintenance-request.json': 'old',
+                   'ops/oidc-verify-request.json': request}
+        scenarios = (
+            ({'README.md': 'new'}, (False, False, False)),
+            ({'ops/staging-request.json': 'new'}, (False, True, False)),
+            ({'ops/maintenance-request.json': 'new'}, (False, False, True)),
+            ({'ops/maintenance-request.json': 'new', 'README.md': 'new'}, (False, False, False)),
+            ({'channel/stable.json.sig.b64': 'new'}, (True, False, False)),
+            ({'releases/odd\nfilename': 'new'}, (True, False, False)),
+            ({'releases/old.cms.b64': None, 'old.cms.b64': 'old'}, (True, False, False)),
+            ({'ops/feature-qa-plans/plan.json': 'new'}, (False, False, False)),
+            ({'ops/oidc-verify-request.json': request.replace('aaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbb')}, (True, False, False)),
+            ({'ops/oidc-verify-request.json': '{}'}, None),
+            ({'ops/oidc-verify-request.json': None}, None),
+        )
+        for changes, expected in scenarios:
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repo = root / 'repo'
+                repo.mkdir()
+                def git(*args):
+                    return subprocess.check_output(['git', '-C', str(repo), *args],
+                                                   stderr=subprocess.PIPE, text=True, timeout=10).strip()
+                def write(path, value):
+                    file = repo / path
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    if value is None:
+                        file.unlink()
+                    else:
+                        file.write_text(value)
+                git('init', '-q')
+                git('config', 'user.name', 'Fixture')
+                git('config', 'user.email', 'fixture@example.invalid')
+                for path, value in initial.items():
+                    write(path, value)
+                git('add', '.')
+                git('commit', '-qm', 'base')
+                before = git('rev-parse', 'HEAD')
+                for path, value in changes.items():
+                    write(path, value)
+                git('add', '-A')
+                git('commit', '-qm', 'change')
+                head = git('rev-parse', 'HEAD')
+                output = root / 'output'
+                env = dict(os.environ, EVENT_KIND='push', BEFORE_SHA=before,
+                           HEAD_SHA=head, GITHUB_OUTPUT=str(output))
+                run = subprocess.run(['python3', '-c', script], cwd=repo, env=env,
+                                     capture_output=True, timeout=10, check=False)
+                if expected is None:
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertFalse(output.exists())
+                else:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    values = dict(line.split('=') for line in output.read_text().splitlines())
+                    actual = tuple(values[k] == 'true' for k in
+                                   ('signed_release_changed', 'staging_request_changed', 'maintenance_only'))
+                    self.assertEqual(actual, expected)
 
     def test_qa_continuation_receipt_scope_behavior(self):
         workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
