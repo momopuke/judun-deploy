@@ -106,7 +106,12 @@ jobs:
           import json
           import re
           import subprocess
-          if os.environ.get('GITHUB_EVENT_NAME') == 'pull_request':
+          event_kind = os.environ.get('GITHUB_EVENT_NAME')
+          main_ref = os.environ.get('GITHUB_REF') == 'refs/heads/main'
+          trusted_main = main_ref and event_kind in ('push', 'workflow_dispatch')
+          scope_known = True
+          pointer_only_push = False
+          if event_kind == 'pull_request':
               with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as event_file:
                   pr = json.load(event_file)['pull_request']
               base, head = pr['base']['sha'], pr['head']['sha']
@@ -118,6 +123,31 @@ jobs:
               if actual != merge or parents != [base, head]:
                   raise SystemExit('RELEASE_BOUNDARY_PR_MERGE_IDENTITY_MISMATCH')
               changed_raw = subprocess.check_output(['git', 'diff', '--no-renames', '--name-only', '-z', base, merge, '--'], timeout=20)
+          elif trusted_main:
+              # main is already protected by the original release PR gate.
+              # Use the exact push event, never compare main with itself.
+              scope_known = False
+              changed_raw = b''
+              if event_kind == 'push':
+                  try:
+                      with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as event_file:
+                          event = json.load(event_file)
+                      before, head = event['before'], event['after']
+                      if (isinstance(before, str) and isinstance(head, str)
+                              and re.fullmatch(r'[0-9a-f]{40}', before)
+                              and re.fullmatch(r'[0-9a-f]{40}', head)
+                              and before != '0'*40 and before != head
+                              and head == os.environ.get('GITHUB_SHA')
+                              and subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, timeout=20).strip() == head
+                              and subprocess.run(['git', 'merge-base', '--is-ancestor', before, head],
+                                                 capture_output=True, timeout=20).returncode == 0):
+                          changed_raw = subprocess.check_output(
+                              ['git', 'diff', '--no-renames', '--name-only', '-z', before, head, '--'], timeout=20)
+                          scope_known = not changed_raw or changed_raw.endswith(b'\0')
+                  except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
+                      pass
+              pointer_only_push = scope_known and changed_raw in (
+                  b'ops/staging-request.json\0', b'ops/maintenance-request.json\0')
           else:
               changed_raw = subprocess.check_output(['git', 'diff', '--no-renames', '--name-only', '-z', 'origin/main...HEAD', '--'], timeout=20)
           changed = [os.fsdecode(name) for name in changed_raw.split(b'\0') if name]
@@ -165,42 +195,29 @@ jobs:
               name for name in changed
               if not name.startswith(allowed) and name not in exact
           ]
-          if forbidden:
-              raise SystemExit("RELEASE_BOUNDARY_FAILURE: " + repr(forbidden))
-          if "ops/maintenance-request.json" in changed and set(changed) != {"ops/maintenance-request.json"}:
-              raise SystemExit("MAINTENANCE_POINTER_MUST_BE_ONLY_CHANGE")
+          # Enforce pre-merge scope on PRs and non-main branches as before.
+          # On protected main, a legitimate signed release may be in a push
+          # containing multiple previously protected merges. Verify the package
+          # and select regressions; do not mistake it for an unapproved PR.
+          if not trusted_main:
+              if forbidden:
+                  raise SystemExit("RELEASE_BOUNDARY_FAILURE: " + repr(forbidden))
+              if "ops/maintenance-request.json" in changed and set(changed) != {"ops/maintenance-request.json"}:
+                  raise SystemExit("MAINTENANCE_POINTER_MUST_BE_ONLY_CHANGE")
           historical_home_changed = any(name.startswith('p0/') or name in {'p3/home_entry_patch.py', 'p3/test_home_entry_patch.py'} for name in changed)
           historical_cms_changed = bool(set(changed) & {'p3/attest_encrypted_source.py', 'p3/test_attest_encrypted_source.py'})
-          maintenance_verifier_changed = bool(set(changed) & {"p3/maintenance_commission_verify.py", "p3/test_maintenance_commission_verify.py", "p3/maintenance_feature_diagnostic_bundle.b64", ".github/workflows/verify-v1286-live.yml"})
-          pointer_only_push = False
-          if (os.environ.get('GITHUB_EVENT_NAME') == 'push'
-                  and os.environ.get('GITHUB_REF') == 'refs/heads/main'):
-              try:
-                  with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as event_file:
-                      event = json.load(event_file)
-                  before, head = event['before'], event['after']
-                  if (isinstance(before, str) and isinstance(head, str)
-                          and re.fullmatch(r'[0-9a-f]{40}', before)
-                          and re.fullmatch(r'[0-9a-f]{40}', head)
-                          and before != '0'*40 and before != head
-                          and head == os.environ.get('GITHUB_SHA')
-                          and subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, timeout=20).strip() == head
-                          and subprocess.run(['git', 'merge-base', '--is-ancestor', before, head],
-                                             capture_output=True, timeout=20).returncode == 0):
-                      pointer_diff = subprocess.check_output(
-                          ['git', 'diff', '--no-renames', '--name-only', '-z', before, head, '--'], timeout=20)
-                      pointer_only_push = pointer_diff in (
-                          b'ops/staging-request.json\0', b'ops/maintenance-request.json\0')
-              except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError):
-                  # Unknown ancestry or event data keeps all regression tests enabled.
-                  pointer_only_push = False
+          maintenance_verifier_changed = not scope_known or bool(set(changed) & {"p3/maintenance_commission_verify.py", "p3/test_maintenance_commission_verify.py", "p3/maintenance_feature_diagnostic_bundle.b64", ".github/workflows/verify-v1286-live.yml"})
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("historical_home_changed=" + str(historical_home_changed).lower(), file=output)
               print("historical_cms_changed=" + str(historical_cms_changed).lower(), file=output)
               print("pointer_only_push=" + str(pointer_only_push).lower(), file=output)
               print("maintenance_verifier_changed=" + str(maintenance_verifier_changed).lower(), file=output)
-          print("SIGNED_CHANNEL_UNCHANGED", True)
-          print("APPROVED_DIFF_FILES", len(changed))
+          if scope_known:
+              signed_surface_changed = any(name.split("/", 1)[0] in {"channel", "keys", "releases"} for name in changed)
+              print("SIGNED_CHANNEL_UNCHANGED", not signed_surface_changed)
+              print("APPROVED_DIFF_FILES", len(changed))
+          else:
+              print("RELEASE_BOUNDARY_SCOPE_UNKNOWN_FULL_REGRESSION")
           PY
   # Historical v125/v126 fixtures are not current-product acceptance.
   # Only exercise the remaining historical sources when those sources change.
