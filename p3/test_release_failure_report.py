@@ -104,6 +104,82 @@ class FailureReportTest(unittest.TestCase):
         postrelease = workflow.split('  postrelease-dual-site-recheck:', 1)[1].split('  report-failed-release:', 1)[0]
         self.assertIn("if: needs.classify-push.outputs.signed_release_changed == 'true'", postrelease)
 
+    def test_unified_scope_uses_protected_push_event(self):
+        workflow = (HERE.parent / '.github/workflows/judun-p0-unified-acceptance.yml').read_text()
+        section = workflow.split('  release-boundary:', 1)[1].split('  quality:', 1)[0]
+        script = textwrap.dedent(section.split("          python3 - <<'PY'\n", 1)[1].split('          PY', 1)[0])
+        scenarios = (
+            ({'README.md': 'new'}, 'push', 'valid', (False, False, False, False)),
+            ({'ops/staging-request.json': 'new'}, 'push', 'valid', (False, False, False, True)),
+            ({'ops/maintenance-request.json': 'new'}, 'push', 'valid', (False, False, False, True)),
+            ({'ops/maintenance-request.json': 'new', 'README.md': 'new'}, 'push', 'valid', (False, False, False, False)),
+            ({'.github/workflows/verify-v1286-live.yml': 'new'}, 'push', 'valid', (False, False, True, False)),
+            ({'p3/test_maintenance_commission_verify.py': 'new'}, 'push', 'valid', (False, False, True, False)),
+            ({'p0/README.md': 'new'}, 'push', 'valid', (True, False, False, False)),
+            ({'p3/attest_encrypted_source.py': 'new'}, 'push', 'valid', (False, True, False, False)),
+            ({'channel/stable.json': 'new', 'README.md': 'new'}, 'push', 'valid', (False, False, False, False)),
+            ({'ops/staging-request.json': 'new'}, 'push', 'zero', (False, False, True, False)),
+            ({'ops/staging-request.json': 'new'}, 'push', 'wrong_head', (False, False, True, False)),
+            ({'ops/staging-request.json': 'new'}, 'push', 'nonancestor', (False, False, True, False)),
+            ({'ops/staging-request.json': 'new'}, 'push', 'missing', (False, False, True, False)),
+            ({'ops/staging-request.json': 'new'}, 'workflow_dispatch', 'valid', (False, False, True, False)),
+        )
+        for changes, kind, baseline, expected in scenarios:
+            with self.subTest(changes=changes, kind=kind, baseline=baseline), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                repo = root / 'repo'
+                repo.mkdir()
+                def git(*args):
+                    return subprocess.check_output(['git', '-C', str(repo), *args],
+                                                   text=True, stderr=subprocess.PIPE, timeout=10).strip()
+                def write(path, value):
+                    p = repo / path
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(value)
+                git('init', '-q')
+                git('config', 'user.name', 'Fixture')
+                git('config', 'user.email', 'fixture@example.invalid')
+                write('README.md', 'base')
+                git('add', '.')
+                git('commit', '-qm', 'base')
+                before = git('rev-parse', 'HEAD')
+                for name, value in changes.items():
+                    write(name, value)
+                git('add', '-A')
+                git('commit', '-qm', 'next')
+                head = git('rev-parse', 'HEAD')
+                git('update-ref', 'refs/remotes/origin/main', head)
+                event = {'before': before, 'after': head}
+                if baseline == 'zero':
+                    event['before'] = '0' * 40
+                elif baseline == 'wrong_head':
+                    event['after'] = before
+                elif baseline == 'nonancestor':
+                    git('checkout', '--detach', before)
+                    git('commit', '--allow-empty', '-qm', 'different branch')
+                    event['before'] = git('rev-parse', 'HEAD')
+                    git('checkout', '--detach', head)
+                elif baseline == 'missing':
+                    event = {}
+                event_path = root / 'event.json'
+                event_path.write_text(__import__('json').dumps(event))
+                output = root / 'output'
+                env = dict(os.environ, GITHUB_EVENT_NAME=kind, GITHUB_REF='refs/heads/main',
+                           GITHUB_SHA=head, GITHUB_EVENT_PATH=str(event_path), GITHUB_OUTPUT=str(output))
+                proc = subprocess.run(['python3', '-c', script], cwd=repo, env=env,
+                                      capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                flags = dict(line.split('=') for line in output.read_text().splitlines())
+                self.assertEqual(tuple(flags[k] == 'true' for k in
+                    ('historical_home_changed', 'historical_cms_changed', 'maintenance_verifier_changed',
+                     'pointer_only_push')), expected)
+                if kind == 'push' and baseline == 'valid':
+                    self.assertIn('APPROVED_DIFF_FILES ' + str(len(changes)), proc.stdout)
+                    self.assertIn('SIGNED_CHANNEL_UNCHANGED ' + str('channel/stable.json' not in changes), proc.stdout)
+                else:
+                    self.assertIn('RELEASE_BOUNDARY_SCOPE_UNKNOWN_FULL_REGRESSION', proc.stdout)
+                    self.assertNotIn('SIGNED_CHANNEL_UNCHANGED', proc.stdout)
+
     def test_release_scope_from_one_real_git_diff(self):
         workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
         block = workflow.split('  classify-push:', 1)[1].split('  verify:', 1)[0]
