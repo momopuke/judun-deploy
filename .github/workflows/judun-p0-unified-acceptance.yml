@@ -1,6 +1,7 @@
 name: JUDUN P0 unified pre-release acceptance (never deploy)
 on:
   push:
+    branches: [main]
     paths: &acceptance_paths
       - "p0/**"
       - "p1/**"
