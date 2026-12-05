@@ -89,11 +89,9 @@ def receive(blob,meta,plan,proof,first,second,cert,key,pin=RECIPIENT_PIN):
     raw=openssl(['cms','-decrypt','-binary','-inform','DER','-recip',str(cert),'-inkey',str(key)],blob)
     need(verify_receipt(raw,plan,proof['native_receipt_sha256'])==proof,'DECRYPTED_RECEIPT_MISMATCH');return raw
 
-def verify_review(raw,sig,pub,proof,acceptance_sha,first,second,pin=ORIGINAL_PIN,*,functional=False):
-    """Only a separate original-signer approval with exact evidence can permit release.
-    The feature runner cannot create this record. Never signs or changes a release.
-    """
-    stable_attestation(first,second,proof)
+def verify_review_document(raw,sig,pub,expected_identity,acceptance_sha,pin=ORIGINAL_PIN,*,functional=None):
+    """Validate the signed review document, not its live evidence or release readiness."""
+    need(type(raw) is bytes and 0<len(raw)<=8192,'REVIEW_SIZE')
     need(sha(pub)==pin and len(sig)==64,'REVIEW_SIGNER_PIN')
     with tempfile.TemporaryDirectory() as d:
         d=Path(d)
@@ -101,7 +99,17 @@ def verify_review(raw,sig,pub,proof,acceptance_sha,first,second,pin=ORIGINAL_PIN
         p=subprocess.run(['openssl','pkeyutl','-verify','-pubin','-inkey',str(d/'pub'),'-rawin','-in',str(d/'review'),'-sigfile',str(d/'sig')],capture_output=True,timeout=10)
         need(p.returncode==0,'REVIEW_SIGNATURE')
     x=json_strict(raw);need(type(x) is dict and set(x)=={'schema','identity','native_receipt_sha256','feature_receipt_sha256','plan_sha256','candidate_acceptance_sha256','review_checks','status'},'REVIEW_FIELDS')
-    need(x['schema']==('judun.feature-release-review.v2' if functional else 'judun.feature-release-review.v1') and x['status']=='PASS','REVIEW_STATUS')
-    need(all(x[k]==proof[k] for k in ('identity','native_receipt_sha256','feature_receipt_sha256','plan_sha256')) and hash_ok(acceptance_sha) and x['candidate_acceptance_sha256']==acceptance_sha,'REVIEW_BINDING')
-    need(type(x['review_checks']) is dict and set(x['review_checks'])==(FUNCTIONAL_REVIEW_CHECKS if functional else REVIEW_CHECKS) and all(hash_ok(v) for v in x['review_checks'].values()),'REVIEW_EVIDENCE_REQUIRED')
+    need(x['schema'] in ('judun.feature-release-review.v1','judun.feature-release-review.v2') and x['status']=='PASS','REVIEW_STATUS')
+    document_functional=x['schema']=='judun.feature-release-review.v2'
+    need(functional is None or functional==document_functional,'REVIEW_STATUS')
+    need(identity(x['identity'])==expected_identity and all(hash_ok(x[k]) for k in ('native_receipt_sha256','feature_receipt_sha256','plan_sha256')) and hash_ok(acceptance_sha) and x['candidate_acceptance_sha256']==acceptance_sha,'REVIEW_BINDING')
+    need(type(x['review_checks']) is dict and set(x['review_checks'])==(FUNCTIONAL_REVIEW_CHECKS if document_functional else REVIEW_CHECKS) and all(hash_ok(v) for v in x['review_checks'].values()),'REVIEW_EVIDENCE_REQUIRED')
+    return x
+
+
+def verify_review(raw,sig,pub,proof,acceptance_sha,first,second,pin=ORIGINAL_PIN,*,functional=False):
+    """Original release gate: require independent signature AND live evidence."""
+    stable_attestation(first,second,proof)
+    x=verify_review_document(raw,sig,pub,proof['identity'],acceptance_sha,pin,functional=functional)
+    need(all(x[k]==proof[k] for k in ('native_receipt_sha256','feature_receipt_sha256','plan_sha256')),'REVIEW_BINDING')
     return True
