@@ -7,6 +7,9 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 
 import direct_deploy_publish as release
 import stage_oidc_client as oidc
@@ -51,6 +54,39 @@ def read_signed_package(commit, public_key, *, historical=False):
     release.expected_target_integrity(parsed)
     release.expected_candidate_receipt(parsed, allow_v189=historical)
     return parsed
+
+
+def verify_stage_with_bounded_retry(candidate, **options):
+    """One retry for a transient read-only OIDC HTTP response, not a new QA run."""
+    health = {oidc.GATEWAY + oidc.PREFIX + path for path in oidc.PATHS}
+    for attempt in (1, 2):
+        try:
+            return oidc.verify_candidate(candidate, **options)
+        except HTTPError as error:
+            url = error.geturl()
+            phase = "UNKNOWN"
+            if url in health:
+                phase = "STAGING_HEALTH"
+            else:
+                try:
+                    origin = urlsplit(url or "")
+                    host = origin.hostname or ""
+                    if origin.scheme == "https" and (host == "actions.githubusercontent.com"
+                            or host.endswith(".actions.githubusercontent.com")):
+                        phase = "OIDC_TOKEN_MINT"
+                except ValueError:
+                    pass
+            code = error.code
+            # Do not log URLs, bodies, headers or bearer tokens.
+            print("PR_STAGE_HTTP_FAILURE", phase, code if type(code) is int else "UNKNOWN",
+                  "attempt", attempt, flush=True)
+            if phase == "UNKNOWN" or code not in (429, 502, 503, 504) or attempt == 2:
+                raise
+            delay = error.headers.get("Retry-After") if error.headers else None
+            if delay is not None and (not re.fullmatch(r"[0-9]", delay) or int(delay) > 3):
+                raise
+            error.close()
+            time.sleep(max(2, int(delay or 0)))
 
 
 def classify_and_verify(base, head, same_repository, *,
@@ -102,7 +138,7 @@ def classify_and_verify(base, head, same_repository, *,
         opts = {"include_native_qa": True}
         if feature_required:
             opts["include_feature_qa"] = True
-        attested = oidc.verify_candidate(candidate, **opts)
+        attested = verify_stage_with_bounded_retry(candidate, **opts)
         proof = oidc.native_qa_summary(attested.get("native_qa", {}),
                                       candidate["expected_managed_file_count"])
         if proof["native_qa_status"] != "PASS":
