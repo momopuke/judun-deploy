@@ -21,6 +21,8 @@ on:
       - "ops/staging-request.json"
       - "ops/feature-qa-plans/**"
       - "ops/maintenance-request.json"
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       qa_candidate_commit:
@@ -32,14 +34,33 @@ on:
 concurrency:
   # Explicit receipt continuation must never cancel an actual production
   # verification. Serialize these read-only requests independently.
-  group: ${{ github.event_name == 'workflow_dispatch' && inputs.qa_candidate_commit != '' && 'judun-qa-readback' || format('judun-production-verification-{0}', github.ref) }}
-  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || inputs.qa_candidate_commit == '' }}
+  group: ${{ github.event_name == 'issue_comment' && 'judun-qa-comment-relay' || (github.event_name == 'workflow_dispatch' && inputs.qa_candidate_commit != '' && 'judun-qa-readback' || format('judun-production-verification-{0}', github.ref)) }}
+  cancel-in-progress: ${{ github.event_name != 'issue_comment' && (github.event_name != 'workflow_dispatch' || inputs.qa_candidate_commit == '') }}
 
 permissions:
   contents: read
 
 jobs:
+  qa-comment-relay:
+    # No OIDC, deployment, signer or production access. Only the original owner
+    # may request the existing exact-candidate read-only dispatch.
+    if: github.event_name == 'issue_comment' && github.repository_id == '1404145305' && github.actor_id == '126347129' && github.event.issue.number == 22 && !github.event.issue.pull_request && startsWith(github.event.comment.body, 'JUDUN_QA_RESUME ')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Dispatch existing exact-candidate QA continuation once
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I -B p3/staging_qa_resume_request.py
+
   classify-push:
+    if: github.event_name != 'issue_comment'
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
