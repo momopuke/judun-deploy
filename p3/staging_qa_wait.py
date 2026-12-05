@@ -18,8 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 READY = 'EVIDENCE_READY_NOT_RELEASE_APPROVAL'
 HEX = re.compile(r'[0-9a-f]{64}\Z')
-MAX_SECONDS = 70 * 60
-POLL_SECONDS = 90
+MAX_SECONDS = 5 * 60
+POLL_SECONDS = 30
 
 
 def need(ok, code):
@@ -261,11 +261,18 @@ def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, cloc
          max_seconds=MAX_SECONDS, interval=POLL_SECONDS, read_hold=None, reuse_initial=True):
     need(type(max_seconds) is int and 0 < max_seconds <= MAX_SECONDS and
          type(interval) is int and 1 <= interval <= POLL_SECONDS, 'QA_WAIT_BOUNDS')
+    deadline = clock() + max_seconds
+
+    def check_deadline():
+        if clock() >= deadline:
+            raise TimeoutError('QA_WAIT_RECEIPT_TIMEOUT_HOLD')
+
     need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
+    check_deadline()
     initial_ready = receipt_ready(initial, target, commit, plan_sha)
+    check_deadline()
     if initial_ready and reuse_initial:
         return initial, 'INITIAL_RECEIPT_ALREADY_READY'
-    deadline = clock() + max_seconds
     transient = 0
     while True:
         remaining = deadline - clock()
@@ -276,23 +283,34 @@ def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, cloc
             raise TimeoutError('QA_WAIT_RECEIPT_TIMEOUT_HOLD')
         try:
             need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
+            check_deadline()
             live = read_build()
+            check_deadline()
             ready = build_ready(live, target, plan_sha)
             if not ready and read_hold is not None:
                 code = read_hold(live)
+                check_deadline()
                 if code:
                     need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
+                    check_deadline()
                     raise ValueError('QA_WAIT_TERMINAL_HOLD_' + code)
             if ready:
                 # The complete read-only two-pass attestation, including its
                 # final pointer read, shares the same bounded transport budget.
                 # A failed pass can never yield a partial approval artifact.
+                check_deadline()
                 r = attest()
+                check_deadline()
                 need(pointer() == commit, 'QA_WAIT_SUPERSEDED')
-                if receipt_ready(r, target, commit, plan_sha):
+                check_deadline()
+                verified = receipt_ready(r, target, commit, plan_sha)
+                check_deadline()
+                if verified:
                     return r, 'FRESH_TWO_PASS_RECEIPT_READY'
                 # A changing summary is not approval; wait for the next stable one.
         except (HTTPError, URLError, TimeoutError) as e:
+            # The hard deadline is never a transient error or a new wait window.
+            check_deadline()
             # Retry only read-only transport failures, not identity/auth failures.
             if isinstance(e, HTTPError) and e.code not in (429, 502, 503, 504):
                 raise

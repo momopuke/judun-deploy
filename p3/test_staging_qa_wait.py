@@ -23,6 +23,53 @@ class WaitTests(unittest.TestCase):
         self.t=0; self.read=Mock(side_effect=reads);self.attest=Mock(side_effect=results);self.pointer=Mock(side_effect=pointers) if pointers else Mock(return_value=C)
         def sleep(s): self.t+=s
         return w.wait(C,T,plan,initial or receipt(),pointer=self.pointer,read_build=self.read,attest=self.attest,clock=lambda:self.t,sleep=sleep,max_seconds=limit,interval=2)
+    def test_five_minute_cap(self):
+        self.assertEqual(w.MAX_SECONDS,300)
+        self.assertEqual(w.POLL_SECONDS,30)
+        with self.assertRaisesRegex(ValueError,'QA_WAIT_BOUNDS'):
+            self.setup_call([],limit=301)
+        self.pointer.assert_not_called()
+
+    def test_deadline_includes_initial_pointer(self):
+        t=[0]; read=Mock(); attest=Mock()
+        def pointer():
+            t[0]=300
+            return C
+        with self.assertRaisesRegex(TimeoutError,'QA_WAIT_RECEIPT_TIMEOUT_HOLD'):
+            w.wait(C,T,P,receipt(N,F),pointer=pointer,read_build=read,attest=attest,
+                   clock=lambda:t[0],sleep=lambda s:t.__setitem__(0,t[0]+s))
+        read.assert_not_called();attest.assert_not_called()
+
+    def test_late_ready_read_cannot_attest(self):
+        t=[0]; attest=Mock()
+        def read():
+            t[0]=300
+            return B
+        with self.assertRaisesRegex(TimeoutError,'QA_WAIT_RECEIPT_TIMEOUT_HOLD'):
+            w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=read,attest=attest,
+                   clock=lambda:t[0],sleep=lambda s:t.__setitem__(0,t[0]+s))
+        attest.assert_not_called()
+
+    def test_late_attestation_cannot_approve_or_retry(self):
+        t=[0]; read=Mock(return_value=B)
+        def attest():
+            t[0]=300
+            return receipt(N,F)
+        with self.assertRaisesRegex(TimeoutError,'QA_WAIT_RECEIPT_TIMEOUT_HOLD'):
+            w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=read,attest=attest,
+                   clock=lambda:t[0],sleep=lambda s:t.__setitem__(0,t[0]+s))
+        read.assert_called_once()
+
+    def test_late_transport_failure_does_not_restart_budget(self):
+        t=[0]; attest=Mock()
+        def read():
+            t[0]=300
+            raise URLError('late')
+        with self.assertRaisesRegex(TimeoutError,'QA_WAIT_RECEIPT_TIMEOUT_HOLD'):
+            w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=read,attest=attest,
+                   clock=lambda:t[0],sleep=lambda s:t.__setitem__(0,t[0]+s))
+        attest.assert_not_called()
+
     def test_pending_then_ready(self):
         r,reason=self.setup_call([{**B,**PN,**PF},B],[receipt(N,F)])
         self.assertEqual(reason,'FRESH_TWO_PASS_RECEIPT_READY');self.assertEqual(self.read.call_count,2);self.attest.assert_called_once()
