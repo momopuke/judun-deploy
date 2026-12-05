@@ -286,6 +286,8 @@ def main():
         result = relay(event, env, now, pointer=pointer,
                        active=lambda: active_original_runs(request), dispatch=dispatch)
     print(result, flush=True)
+    if result == 'QA_DELIVERY_ORIGINAL_IN_FLIGHT_HOLD':
+        raise SystemExit(1)  # Preserve the HOLD and use the original #22 failure reporter.
 
 
 if __name__ == '__main__':
