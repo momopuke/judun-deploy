@@ -741,3 +741,136 @@ class SignedChannelPublisherTests(TestCase):
             mapping[r]=b"other"
             with self.assertRaisesRegex(ValueError,"REGISTERED_REVIEW_MISMATCH"):
                 pub.verify_registered_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40)
+
+    def test_submit_missing_review_only_registers_pair_and_never_publishes(self):
+        _,_,files,info=self.signed_bundle()
+        m,sig,cms=map(lambda i:files[i][1],(0,1,2))
+        pair=(files[4][1],files[5][1])
+        def read(method,path,token,body=None,missing_ok=False):
+            self.assertEqual(method,"GET")
+            if path=="/git/ref/heads/main": return {"object":{"sha":"a"*40}}
+            if path.startswith("/contents/keys/"): raw=self.pubkey.read_bytes()
+            elif path.startswith("/contents/channel/"): raw=json.dumps({"target_artifact_id":info["base_artifact_id"]}).encode()
+            else: self.fail(path)
+            return {"content":base64.b64encode(raw).decode()}
+        check=mock.Mock()
+        with mock.patch.object(pub,"github",side_effect=read), mock.patch.object(pub,"verify_registered_bundle_review",return_value=False), mock.patch.object(pub,"register_bundle_review",return_value={"state":"REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL"}) as register:
+            result=pub.publish_atomic(m,sig,cms,info,self.pubkey,"fixture",check,bundle_review=pair,submit_review=True)
+            self.assertEqual(result["state"],"REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL")
+            register.assert_called_once_with(info,*pair,self.pubkey,"fixture","a"*40)
+            check.assert_not_called()
+
+    def test_submit_review_pair_partial_or_missing_plan_cannot_register(self):
+        _,_,files,info=self.signed_bundle()
+        review,rs=files[4][1],files[5][1]
+        p,ps,r,rs_path=policy.paths(info)
+        mapping={r:review,rs_path:None,p:None,ps:None}
+        def get(method,path,token,body=None,missing_ok=False):
+            self.assertEqual(method,"GET")
+            data=mapping[path.removeprefix("/contents/").split("?")[0]]
+            return None if data is None else {"content":base64.b64encode(data).decode()}
+        with mock.patch.object(pub,"github",side_effect=get):
+            with self.assertRaisesRegex(ValueError,"REGISTERED_REVIEW_MISMATCH"):
+                pub.verify_registered_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40,allow_missing=True)
+            mapping[r]=None
+            with self.assertRaisesRegex(ValueError,"REVIEW_REGISTRATION_REQUIRED"):
+                pub.verify_registered_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40,allow_missing=True)
+
+    def test_review_registration_reuses_exact_branch_and_pr_no_private_acceptance(self):
+        _,_,files,info=self.signed_bundle()
+        review,rs=files[4][1],files[5][1]
+        branch="ops/feature-review-"+info["expected_source_tree_sha256"]
+        existing=False
+        existing_pr=False
+        closed=False
+        current="a"*40
+        calls=[]
+        def api(method,path,token,body=None,missing_ok=False):
+            nonlocal existing,existing_pr
+            calls.append((method,path,body))
+            if path=="/git/ref/heads/main":
+                return {"object":{"sha":current}}
+            if path=="/git/ref/heads/"+branch:
+                return {"object":{"sha":"e"*40}} if existing else None
+            if path.startswith("/pulls?"):
+                return [pr()] if existing_pr else []
+            if path=="/git/commits/"+"a"*40:
+                return {"tree":{"sha":"b"*40}}
+            if path=="/git/commits/"+"e"*40:
+                return {"tree":{"sha":"d"*40},"parents":[{"sha":"a"*40}]}
+            if path=="/git/blobs":
+                return {"sha":pub.git_blob_oid(base64.b64decode(body["content"]))}
+            if path=="/git/trees":
+                self.assertEqual(body,{"base_tree":"b"*40,"tree":[
+                    {"path":path,"mode":"100644","type":"blob","sha":pub.git_blob_oid(data)}
+                    for path,data in zip(policy.paths(info)[2:],(review,rs))]})
+                return {"sha":"d"*40}
+            if path=="/git/commits":
+                self.assertEqual(body["parents"],["a"*40])
+                return {"sha":"e"*40}
+            if path=="/git/refs":
+                self.assertEqual(body,{"ref":"refs/heads/"+branch,"sha":"e"*40})
+                existing=True
+                return {}
+            if path=="/pulls":
+                existing_pr=True
+                return pr()
+            self.fail(path)
+        def pr():
+            return {"number":42,"state":"closed" if closed else "open","head":{"sha":"e"*40,"ref":branch,"repo":{"full_name":pub.REPO}},"base":{"ref":"main","sha":"a"*40}}
+        with mock.patch.object(pub,"github",side_effect=api), mock.patch.object(pub,"verify_selected_review_candidate") as verify:
+            first=pub.register_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40)
+            second=pub.register_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40)
+            self.assertEqual(first,second)
+            self.assertEqual(first["state"],"REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL")
+            self.assertEqual(verify.call_count,2)
+            self.assertEqual(sum(x[0]=="POST" and x[1]=="/git/blobs" for x in calls),2)
+            self.assertEqual(sum(x[0]=="POST" and x[1]=="/pulls" for x in calls),1)
+            self.assertFalse(any(x[0]=="PATCH" for x in calls))
+            closed=True
+            before=len(calls)
+            with self.assertRaisesRegex(ValueError,"PRIOR_PR_HOLD"):
+                pub.register_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40)
+            self.assertTrue(all(x[0]=="GET" for x in calls[before:]))
+            closed=False
+            current="c"*40
+            before=len(calls)
+            with self.assertRaisesRegex(ValueError,"MAIN_CHANGED"):
+                pub.register_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40)
+            self.assertTrue(all(x[0]=="GET" for x in calls[before:]))
+
+    def test_review_registration_requires_original_selected_signed_identity(self):
+        import staging_deploy_request as stage
+        _,_,_,info=self.signed_bundle()
+        i=policy.target_identity(info)
+        target=dict(i)
+        target["file_count"]=target.pop("count")
+        commit="b"*40
+        raw=json.dumps({"schema":stage.SCHEMA,"target":target,"base_snapshot":"BASE-"+"a"*64,
+                        "zip_sha256":"c"*64,"cms_sha256":"d"*64}).encode()
+        msg=self.root/"stage-msg";msg.write_bytes(raw)
+        sig=base64.b64encode(subprocess.check_output(["openssl","pkeyutl","-sign","-rawin","-inkey",str(self.root/"private.pem"),"-in",str(msg)]))
+        data={"ops/staging-request.json":json.dumps({"candidate_commit":commit}).encode(),
+              "staging/candidate.json":raw,"staging/candidate.json.sig.b64":sig}
+        def read(method,path,token,body=None,missing_ok=False):
+            self.assertEqual(method,"GET")
+            name,ref=path.removeprefix("/contents/").split("?ref=")
+            self.assertEqual(ref,"a"*40 if name.startswith("ops/") else commit)
+            return {"content":base64.b64encode(data[name]).decode()}
+        with mock.patch.object(pub,"github",side_effect=read),mock.patch.object(stage,"KEY_SHA256",sha256(self.pubkey.read_bytes()).hexdigest()):
+            pub.verify_selected_review_candidate(info,self.pubkey,"fixture","a"*40)
+            with self.assertRaisesRegex(ValueError,"REVIEW_STAGE_CANDIDATE_MISMATCH"):
+                pub.verify_selected_review_candidate({**info,"expected_source_tree_sha256":"f"*64},self.pubkey,"fixture","a"*40)
+            data["staging/candidate.json.sig.b64"]=b"invalid"
+            with self.assertRaises(ValueError):
+                pub.verify_selected_review_candidate(info,self.pubkey,"fixture","a"*40)
+
+    def test_submit_cli_preserves_explicit_review_not_release_state(self):
+        path,digest,_,info=self.signed_bundle()
+        options=["publisher","--signed-package",str(path),"--package-sha",digest,"--submit",
+                 "--public-key",str(self.pubkey),"--expected-base-artifact",info["base_artifact_id"],
+                 "--expected-source-tree-sha256","a"*64]
+        with mock.patch("sys.argv",options), mock.patch.dict(pub.os.environ,{"GITHUB_TOKEN":"fixture"}), mock.patch.object(pub,"RELEASE_KEY_SHA256",sha256(self.pubkey.read_bytes()).hexdigest()), mock.patch.object(pub,"publish_atomic",return_value={"state":"REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL"}) as submit, mock.patch("builtins.print") as output:
+            self.assertEqual(pub.run(),0)
+            self.assertTrue(submit.call_args.kwargs["submit_review"])
+            self.assertEqual(output.call_args.args[0],"DIRECT_DEPLOY_REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL")

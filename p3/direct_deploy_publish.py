@@ -128,23 +128,28 @@ def read_signed_bundle(path, expected_sha, pubkey):
     return manifest,signature,cms,parsed,review,review_sig
 
 
-def verify_registered_bundle_review(parsed, review, review_sig, pubkey, token, head):
-    """Preflight the exact signed pair already registered on protected main.
+def verify_registered_bundle_review(parsed, review, review_sig, pubkey, token, head, *, allow_missing=False):
+    """Preflight the exact signed pair and plan on protected main.
     This never substitutes for the live OIDC proof in the original release gate.
     """
     import feature_gate_policy as policy
     import feature_evidence as evidence
     p,ps,r,rs=policy.paths(parsed)
-    def read(path, limit):
+    def read(path, limit, *, optional=False):
         raw=github("GET","/contents/"+path+"?ref="+head,token,missing_ok=True)
         if raw is None:
+            if optional:
+                return None
             deny("SIGNED_PACKAGE_REVIEW_REGISTRATION_REQUIRED")
         data=_github_contents(raw)
         if not 0<len(data)<=limit:
             deny("SIGNED_PACKAGE_CONTROL_SIZE")
         return data
-    registered,registered_sig=read(r,8192),read(rs,1024)
-    if (registered,registered_sig)!=(review,review_sig):
+    registered,registered_sig=read(r,8192,optional=True),read(rs,1024,optional=True)
+    missing=(registered,registered_sig)==(None,None)
+    if missing and not allow_missing:
+        deny("SIGNED_PACKAGE_REVIEW_REGISTRATION_REQUIRED")
+    if not missing and (registered,registered_sig)!=(review,review_sig):
         deny("SIGNED_PACKAGE_REGISTERED_REVIEW_MISMATCH")
     plan=read(p,8192)
     scope=policy.verify_plan(parsed,plan,read(ps,1024),load(pubkey,4096),pin=RELEASE_KEY_SHA256)
@@ -153,6 +158,106 @@ def verify_registered_bundle_review(parsed, review, review_sig, pubkey, token, h
         (doc["schema"]=="judun.feature-release-review.v2") !=
         (scope.get("model_policy")==policy.FUNCTIONAL_POLICY)):
         deny("SIGNED_PACKAGE_REVIEW_PLAN_MISMATCH")
+    return not missing
+
+
+def verify_selected_review_candidate(parsed, pubkey, token, head):
+    """The signed review may register only for the current immutable stage selection."""
+    import staging_deploy_request as stage
+    import feature_gate_policy as policy
+    def read(path,ref,limit):
+        raw=_github_contents(github("GET","/contents/"+path+"?ref="+ref,token))
+        if not 0<len(raw)<=limit:
+            deny("REVIEW_STAGE_CONTROL_SIZE")
+        return raw
+    pointer=stage.request_commit(lambda _,limit:read("ops/staging-request.json",head,limit))
+    if pointer is None:
+        deny("REVIEW_STAGE_CANDIDATE_MISSING")
+    with tempfile.TemporaryDirectory(prefix="judun-review-candidate-") as directory:
+        _,target,_=stage.signed_candidate(
+            read("staging/candidate.json",pointer,8192),
+            read("staging/candidate.json.sig.b64",pointer,1024),Path(directory),pubkey)
+    if policy.target_identity(parsed)!={"version":target.version,"artifact_id":target.artifact_id,
+           "build_instance_id":target.build_instance_id,"source_tree_sha256":target.source_tree_sha256,
+           "count":target.file_count}:
+        deny("REVIEW_STAGE_CANDIDATE_MISMATCH")
+
+
+def register_bundle_review(parsed, review, review_sig, pubkey, token, head):
+    """Open/reuse exactly two independent-review files; never merge or publish.
+    Caller has validated the original signed ZIP, plan and absence of both files.
+    """
+    import feature_gate_policy as policy
+    verify_selected_review_candidate(parsed,pubkey,token,head)
+    def unchanged():
+        if github("GET","/git/ref/heads/main",token).get("object",{}).get("sha")!=head:
+            deny("REVIEW_REGISTRATION_MAIN_CHANGED")
+    unchanged()
+    paths=policy.paths(parsed)[2:]
+    items=list(zip(paths,(review,review_sig)))
+    branch="ops/feature-review-"+parsed["expected_source_tree_sha256"]
+    ref_path="/git/ref/heads/"+branch
+    candidate=github("GET",ref_path,token,missing_ok=True)
+    params=urlencode({"state":"all","head":REPO.split("/")[0]+":"+branch,"base":"main"})
+    matches=github("GET","/pulls?"+params,token)
+    if not isinstance(matches,list) or len(matches)>1:
+        deny("REVIEW_REGISTRATION_PR_AMBIGUOUS")
+    if matches and (candidate is None or matches[0].get("state")!="open"):
+        deny("REVIEW_REGISTRATION_PRIOR_PR_HOLD")
+    parents=[head]
+    if candidate is not None:
+        sha=candidate.get("object",{}).get("sha")
+        if not isinstance(sha,str) or not re.fullmatch(r"[0-9a-f]{40}",sha):
+            deny("REVIEW_REGISTRATION_REF")
+        actual=github("GET","/git/commits/"+sha,token)
+        parents=[x.get("sha") for x in actual.get("parents",[])]
+        # An independently updated branch is reusable only if its last parent
+        # is exact current main and the entire tree matches the two-file change.
+        if len(parents) not in (1,2) or parents[-1]!=head or not all(
+                isinstance(x,str) and re.fullmatch(r"[0-9a-f]{40}",x) for x in parents):
+            deny("REVIEW_REGISTRATION_STALE_BRANCH")
+    base=github("GET","/git/commits/"+head,token)
+    rows=[]
+    for path,content in items:
+        oid=git_blob_oid(content)
+        if candidate is None:
+            result=github("POST","/git/blobs",token,
+                          {"content":base64.b64encode(content).decode(),"encoding":"base64"})
+            if result.get("sha")!=oid:
+                deny("REVIEW_REGISTRATION_BLOB_MISMATCH")
+        rows.append({"path":path,"mode":"100644","type":"blob","sha":oid})
+    tree=github("POST","/git/trees",token,{"base_tree":base["tree"]["sha"],"tree":rows})
+    expected_tree=tree.get("sha")
+    if not isinstance(expected_tree,str) or not re.fullmatch(r"[0-9a-f]{40}",expected_tree):
+        deny("REVIEW_REGISTRATION_TREE_INVALID")
+    unchanged()
+    if candidate is None:
+        created=github("POST","/git/commits",token,{"message":"Register original independent QA review",
+                       "tree":expected_tree,"parents":[head]})
+        sha=created.get("sha")
+        if not isinstance(sha,str) or not re.fullmatch(r"[0-9a-f]{40}",sha):
+            deny("REVIEW_REGISTRATION_COMMIT_INVALID")
+        github("POST","/git/refs",token,{"ref":"refs/heads/"+branch,"sha":sha})
+        if github("GET",ref_path,token).get("object",{}).get("sha")!=sha:
+            deny("REVIEW_REGISTRATION_REF")
+        actual=github("GET","/git/commits/"+sha,token)
+    if (actual.get("tree",{}).get("sha")!=expected_tree or
+            [x.get("sha") for x in actual.get("parents",[])]!=parents):
+        deny("REVIEW_REGISTRATION_TREE_MISMATCH")
+    unchanged()
+    pr=matches[0] if matches else github("POST","/pulls",token,{
+        "title":"Register independent QA review "+parsed["expected_display_version"],
+        "head":branch,"base":"main",
+        "body":"Original signed independent review pair only. Not a release PR or live QA approval."})
+    number=pr.get("number")
+    if (type(number) is not int or number<1 or pr.get("state")!="open" or
+            pr.get("head",{}).get("sha")!=sha or pr.get("head",{}).get("ref")!=branch or
+            pr.get("head",{}).get("repo",{}).get("full_name")!=REPO or
+            pr.get("base",{}).get("ref")!="main" or pr.get("base",{}).get("sha")!=head):
+        deny("REVIEW_REGISTRATION_PR_IDENTITY")
+    unchanged()
+    return {"review_commit":sha,"pull_request":f"https://github.com/{REPO}/pull/{number}",
+            "state":"REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL"}
 
 
 def parse_signed_manifest(raw, sig_b64, cms_b64, pubkey):
@@ -325,7 +430,7 @@ def _github_contents(raw):
 
 
 def publish_atomic(manifest, signature_b64, cms_b64, parsed, pubkey, token,
-                   check_current_live, *, bundle_review=None):
+                   check_current_live, *, bundle_review=None, submit_review=False):
     """Submit one candidate commit for review; never write the main ref."""
     ref = github("GET", "/git/ref/heads/main", token)
     head = ref["object"]["sha"]
@@ -335,13 +440,17 @@ def publish_atomic(manifest, signature_b64, cms_b64, parsed, pubkey, token,
     key_file = github("GET", "/contents/keys/release_signing_public.pem?ref=" + head, token)
     if _github_contents(key_file) != load(pubkey, 4096):
         deny("PUBLISH_KEY_NOT_PINNED_TO_MAIN")
+    registered=True
     if bundle_review is not None:
-        verify_registered_bundle_review(parsed,*bundle_review,pubkey,token,head)
+        registered=verify_registered_bundle_review(parsed,*bundle_review,pubkey,token,head,
+                                                     allow_missing=submit_review)
     # The exact signed release may already have been merged while the
     # caller lost its response. Reconcile before checking the old live base
     # or writing Git objects; a channel match alone is not enough.
     channel_bytes = _github_contents(channel)
     if channel_bytes == manifest:
+        if not registered:
+            deny("SIGNED_PACKAGE_PUBLISHED_REVIEW_MISSING")
         published = verify_published_channel(manifest, signature_b64, cms_b64, parsed, pubkey, token)
         return {"published_commit": published,
                 "state": "SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED"}
@@ -351,6 +460,10 @@ def publish_atomic(manifest, signature_b64, cms_b64, parsed, pubkey, token,
         deny("INSTALLED_CHANNEL_UNVERIFIED")
     if installed.get("target_artifact_id") != parsed["base_artifact_id"]:
         deny("CHANNEL_BASE_NOT_LIVE_BASE")
+    if not registered:
+        # Only the explicit signed-package submission mode reaches this path.
+        # The independent review is registered, never manufactured or merged.
+        return register_bundle_review(parsed,*bundle_review,pubkey,token,head)
     if github("GET", "/contents/" + parsed["payload_path"] + "?ref=" + head,
               token, missing_ok=True) is not None:
         deny("RELEASE_PAYLOAD_PATH_EXISTS")
@@ -656,6 +769,8 @@ def run():
     operation = ap.add_mutually_exclusive_group()
     operation.add_argument("--publish", action="store_true",
                            help="Open a signed release PR without merging or deploying")
+    operation.add_argument("--submit",action="store_true",
+                           help="Signed ZIP only: open/reuse independent review PR first, then formal PR after merge")
     operation.add_argument("--verify-published", action="store_true",
                            help="Read back a previously published signed channel and check the VPS")
     operation.add_argument("--check-package",action="store_true",
@@ -666,7 +781,7 @@ def run():
             ap.error("Signed ZIP requires --package-sha and cannot mix separate input files")
         if a.verify_published:
             ap.error("Use --check-package or --publish with signed ZIP; explicit live readback uses original mode")
-    elif a.package_sha or a.check_package or not all((a.manifest,a.signature,a.payload)):
+    elif a.package_sha or a.check_package or a.submit or not all((a.manifest,a.signature,a.payload)):
         ap.error("Supply either all original separate files or the signed ZIP")
     try:
         if not HEX64.fullmatch(a.expected_source_tree_sha256):
@@ -717,7 +832,7 @@ def run():
             if (ready.get("status") != "ready"
                     or ready.get("version") != parsed["base_artifact_id"].split("-")[1]):
                 deny("LIVE_BASE_READINESS_MISMATCH")
-        if not a.publish:
+        if not (a.publish or a.submit):
             check()
             print("DIRECT_DEPLOY_SIGNED_PREFLIGHT_PASS; NO_PUBLICATION")
             return 0
@@ -730,9 +845,13 @@ def run():
         # A Sites-wide SIWC bypass token is not needed in the private builder.
         print("STAGING_PROOF_REQUIRED_BY_PROTECTED_PR_GATE", flush=True)
         opts = {"bundle_review":bundle_review} if bundle_review is not None else {}
+        if a.submit:
+            opts["submit_review"]=True
         request = publish_atomic(manifest, sig, cms, parsed, a.public_key, token, check, **opts)
         if request.get("state") == "SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED":
             print("DIRECT_DEPLOY_SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED", json.dumps(request), flush=True)
+        elif request.get("state")=="REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL":
+            print("DIRECT_DEPLOY_REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL",json.dumps(request),flush=True)
         else:
             print("DIRECT_DEPLOY_RELEASE_PR_OPENED_NOT_DEPLOYED", json.dumps(request), flush=True)
         return 0
