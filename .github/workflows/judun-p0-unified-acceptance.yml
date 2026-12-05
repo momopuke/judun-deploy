@@ -55,6 +55,7 @@ jobs:
       historical_cms_changed: ${{ steps.boundary.outputs.historical_cms_changed }}
       maintenance_verifier_changed: ${{ steps.boundary.outputs.maintenance_verifier_changed }}
       pointer_only_push: ${{ steps.boundary.outputs.pointer_only_push }}
+      stage_control_only_push: ${{ steps.boundary.outputs.stage_control_only_push }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -169,6 +170,12 @@ jobs:
           }
           plans = {name for name in changed if re.fullmatch(
               r'ops/feature-qa-plans/[a-f0-9]{64}\.json(?:\.sig\.b64)?', name)}
+          manifests = {name for name in plans if name.endswith('.json')}
+          atomic_plan = (len(manifests) == 1 and
+                         plans == manifests | {name+'.sig.b64' for name in manifests} and
+                         set(changed) == plans | {'ops/staging-request.json'})
+          stage_control_only_push = (trusted_main and event_kind == 'push' and scope_known and
+                                     (set(changed) == {'ops/staging-request.json'} or atomic_plan))
           forbidden = [
               name for name in changed
               if not name.startswith(allowed) and name not in exact and name not in plans
@@ -181,9 +188,7 @@ jobs:
               if forbidden:
                   raise SystemExit("RELEASE_BOUNDARY_FAILURE: " + repr(forbidden))
               if plans:
-                  manifests = {name for name in plans if name.endswith('.json')}
-                  if (len(manifests) != 1 or plans != manifests | {name+'.sig.b64' for name in manifests}
-                          or set(changed) != plans | {'ops/staging-request.json'}):
+                  if not atomic_plan:
                       raise SystemExit('STAGING_PLAN_POINTER_MUST_BE_ATOMIC')
               if "ops/maintenance-request.json" in changed and set(changed) != {"ops/maintenance-request.json"}:
                   raise SystemExit("MAINTENANCE_POINTER_MUST_BE_ONLY_CHANGE")
@@ -194,6 +199,7 @@ jobs:
               print("historical_home_changed=" + str(historical_home_changed).lower(), file=output)
               print("historical_cms_changed=" + str(historical_cms_changed).lower(), file=output)
               print("pointer_only_push=" + str(pointer_only_push).lower(), file=output)
+              print("stage_control_only_push=" + str(stage_control_only_push).lower(), file=output)
               print("maintenance_verifier_changed=" + str(maintenance_verifier_changed).lower(), file=output)
           if scope_known:
               signed_surface_changed = any(name.split("/", 1)[0] in {"channel", "keys", "releases"} for name in changed)
@@ -250,6 +256,10 @@ jobs:
 
   main-signed-publisher:
     needs: release-boundary
+    # The protected staging PR already ran this exact offline suite. On a
+    # proven data-only main push the original live workflow still verifies
+    # the signed channel and candidate; never reuse unknown/mixed scope.
+    if: needs.release-boundary.outputs.stage_control_only_push != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
