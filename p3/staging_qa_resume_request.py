@@ -175,34 +175,42 @@ def auto_relay(event, env, now, *, pointer, metadata, target, published, plan_ha
 
 
 def recent_evidence(request, commit, since):
-    """A recent original artifact suppresses duplicate *read-only* work only."""
-    prefix = 'judun-staging-qa-ready-' + commit + '-'
-    # Bound the search; an incomplete list is not permission to dispatch again.
-    for page in range(1, 4):
-        obj = request('/actions/artifacts?per_page=100&page='+str(page))
-        rows, total = obj.get('artifacts'), obj.get('total_count')
-        need(type(rows) is list and type(total) is int and 0 <= total <= 300 and
-             len(rows) == max(0, min(100,total-(page-1)*100)), 'QA_DELIVERY_ARTIFACT_LIST')
-        for row in rows:
-            name = row.get('name','')
-            if not (type(name) is str and re.fullmatch(re.escape(prefix)+r'[1-9][0-9]*',name)
-                    and row.get('expired') is False):
+    """Check recent original runs, not the whole growing artifact archive."""
+    from urllib.parse import quote
+    # The original observation job has a 100-minute job timeout. A two-hour
+    # lookback covers ordinary runs; a truncated recent list must HOLD.
+    cutoff = (since-dt.timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
+    obj = request('/actions/runs?branch=main&status=success&created='+quote('>='+cutoff,safe='')+'&per_page=100')
+    rows, total = obj.get('workflow_runs'), obj.get('total_count')
+    need(type(rows) is list and type(total) is int and 0 <= total <= 100
+         and total == len(rows), 'QA_DELIVERY_RECENT_RUN_LIST')
+    for run in rows:
+        need(type(run) is dict and type(run.get('workflow_id')) is int
+             and type(run.get('event')) is str, 'QA_DELIVERY_RECENT_RUN_ROW')
+        if not (run['workflow_id'] == WORKFLOW_ID and run['event'] in ('push','workflow_dispatch')):
+            continue
+        updated = dt.datetime.fromisoformat(run['updated_at'].replace('Z','+00:00'))
+        if updated < since:
+            continue
+        need(type(run.get('id')) is int and run['id']>0 and
+             type(run.get('run_attempt')) is int and run['run_attempt']>0 and
+             run.get('head_branch')=='main' and run['head_repository']['id']==REPO_ID
+             and run['repository']['id']==REPO_ID, 'QA_DELIVERY_RECENT_RUN_IDENTITY')
+        name = 'judun-staging-qa-ready-'+commit+'-'+str(run['run_attempt'])
+        art = request('/actions/runs/'+str(run['id'])+'/artifacts?name='+name+'&per_page=100')
+        artifacts, count = art.get('artifacts'), art.get('total_count')
+        need(type(artifacts) is list and type(count) is int and 0 <= count <= 1
+             and count == len(artifacts), 'QA_DELIVERY_ARTIFACT_LIST')
+        for row in artifacts:
+            if row.get('name') != name or row.get('expired') is not False:
                 continue
             created = dt.datetime.fromisoformat(row['created_at'].replace('Z','+00:00'))
-            if created < since:
-                continue
-            run = row['workflow_run']
-            if not (run.get('repository_id') == REPO_ID and run.get('head_repository_id') == REPO_ID
-                    and run.get('head_branch') == 'main' and type(run.get('id')) is int and run['id'] > 0):
-                continue
-            full = request('/actions/runs/'+str(run['id']))
-            if (full.get('workflow_id') == WORKFLOW_ID and full.get('head_sha') == run.get('head_sha')
-                    and full.get('conclusion') == 'success' and full.get('event') in ('push','workflow_dispatch')):
+            source = row['workflow_run']
+            if (created >= since and source.get('id') == run['id'] and
+                    source.get('repository_id') == REPO_ID and source.get('head_repository_id') == REPO_ID and
+                    source.get('head_branch') == 'main' and source.get('head_sha') == run.get('head_sha')):
                 return True
-        if page*100 >= total:
-            return False
-    raise ValueError('QA_DELIVERY_ARTIFACT_LIMIT')
-
+    return False
 
 def main():
     env = os.environ

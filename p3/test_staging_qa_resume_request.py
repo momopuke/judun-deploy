@@ -224,10 +224,16 @@ class DeliveryTests(unittest.TestCase):
             'created_at':'2026-12-05T16:59:50Z','workflow_run':{
                 'id':123,'repository_id':r.REPO_ID,'head_repository_id':r.REPO_ID,
                 'head_branch':'main','head_sha':'a'*40}}
-        full={'workflow_id':r.WORKFLOW_ID,'head_sha':'a'*40,'conclusion':'success','event':'push'}
-        self.assertTrue(r.recent_evidence(Mock(side_effect=[{'total_count':1,'artifacts':[row]},full]),C,NOW-dt.timedelta(seconds=20)))
+        full={'id':123,'workflow_id':r.WORKFLOW_ID,'head_sha':'a'*40,
+            'event':'push','run_attempt':2,'head_branch':'main',
+            'updated_at':'2026-12-05T17:00:00Z',
+            'repository':{'id':r.REPO_ID},'head_repository':{'id':r.REPO_ID}}
+        request=Mock(side_effect=[{'total_count':1,'workflow_runs':[full]},
+                                  {'total_count':1,'artifacts':[row]}])
+        self.assertTrue(r.recent_evidence(request,C,NOW-dt.timedelta(seconds=20)))
+        self.assertIn('/artifacts?name=judun-staging-qa-ready-'+C+'-2',request.call_args.args[0])
         full['workflow_id']=1
-        self.assertFalse(r.recent_evidence(Mock(side_effect=[{'total_count':1,'artifacts':[row]},full]),C,NOW-dt.timedelta(seconds=20)))
+        self.assertFalse(r.recent_evidence(Mock(return_value={'total_count':1,'workflow_runs':[full]}),C,NOW-dt.timedelta(seconds=20)))
     def test_existing_evidence_truncated_blocks(self):
-        with self.assertRaisesRegex(ValueError,'QA_DELIVERY_ARTIFACT_LIST'):
-            r.recent_evidence(Mock(return_value={'total_count':101,'artifacts':[]}),C,NOW)
+        with self.assertRaisesRegex(ValueError,'QA_DELIVERY_RECENT_RUN_LIST'):
+            r.recent_evidence(Mock(return_value={'total_count':101,'workflow_runs':[]}),C,NOW)
