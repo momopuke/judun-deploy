@@ -205,6 +205,8 @@ jobs:
 
       - name: Read the protected staging request
         id: stage_request
+        env:
+          STAGING_REQUEST_CHANGED: ${{ needs.classify-push.outputs.staging_request_changed }}
         run: |
           python3 -I -B - <<'PY'
           import os, sys
@@ -214,16 +216,23 @@ jobs:
           pointer = Path('ops/staging-request.json')
           commit = request_commit(lambda _, limit: read_regular(pointer, limit))
           if commit:
+              from staging_request_readback import requires_readback
+              sys.path.insert(0, str(Path('.github/scripts').resolve()))
+              from verify_release import verify_package
+              required = requires_readback(commit, os.environ['STAGING_REQUEST_CHANGED'], verify_package())
               with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
                   print(f'commit={commit}', file=output)
+                  print('readback=' + str(required).lower(), file=output)
+              if not required:
+                  print('STAGING_READBACK_REUSED_SIGNED_TARGET; NOT_NEW_LIVE_ATTESTATION', flush=True)
           PY
       - name: Attest live staging against its signed request twice
-        if: steps.stage_request.outputs.commit != ''
+        if: steps.stage_request.outputs.commit != '' && steps.stage_request.outputs.readback == 'true'
         env:
           STAGE_COMMIT: ${{ steps.stage_request.outputs.commit }}
         run: python3 -I -B p3/staging_request_readback.py "$STAGE_COMMIT"
       - name: Preserve the two-pass staging receipt
-        if: steps.stage_request.outputs.commit != ''
+        if: steps.stage_request.outputs.commit != '' && steps.stage_request.outputs.readback == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: judun-staging-readback-${{ steps.stage_request.outputs.commit }}
@@ -234,7 +243,7 @@ jobs:
       # A tooling-only run resumes the same read-only wait; signed publication never waits for QA.
       - name: Continue to stable QA evidence on protected staging request
         id: qa_continue
-        if: steps.stage_request.outputs.commit != '' && needs.classify-push.outputs.signed_release_changed == 'false'
+        if: steps.stage_request.outputs.commit != '' && steps.stage_request.outputs.readback == 'true' && needs.classify-push.outputs.signed_release_changed == 'false'
         env:
           STAGE_COMMIT: ${{ steps.stage_request.outputs.commit }}
           STAGING_REQUEST_CHANGED: ${{ needs.classify-push.outputs.staging_request_changed }}

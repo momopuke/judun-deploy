@@ -95,6 +95,9 @@ class FailureReportTest(unittest.TestCase):
         self.assertEqual(classify.count("'git', 'diff'"), 1)
         continuation = workflow.split('      - name: Continue to stable QA evidence', 1)[1].split('      - name: Preserve stable QA evidence', 1)[0]
         self.assertIn("steps.stage_request.outputs.commit != ''", continuation)
+        self.assertIn("steps.stage_request.outputs.readback == 'true'", continuation)
+        self.assertIn("required = requires_readback(commit, os.environ['STAGING_REQUEST_CHANGED'], verify_package())", workflow)
+        self.assertEqual(workflow.count("steps.stage_request.outputs.readback == 'true'"), 3)
         self.assertIn("signed_release_changed == 'false'", continuation)
         self.assertIn('STAGING_REQUEST_CHANGED: ${{ needs.classify-push.outputs.staging_request_changed }}', continuation)
         self.assertIn('false) args+=(--resume)', continuation)

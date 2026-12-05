@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 from unittest import TestCase, mock
+from urllib.error import HTTPError
 
 import release_pr_gate as gate
 
@@ -153,6 +154,44 @@ class ReleasePullRequestGateTests(TestCase):
             with self.assertRaisesRegex(ValueError, "OIDC_UNVERIFIED"):
                 gate.classify_and_verify(self.base, head, True,
                                          check_live=False, check_stage=True)
+
+    def test_transient_oidc_health_retries_only_once_before_real_validation(self):
+        self.release(191)
+        head = self.commit("Candidate")
+        url = gate.oidc.GATEWAY + gate.oidc.PREFIX + "/health/build"
+        response = {"native_qa": {"native_qa_status": "PASS",
+                    "native_qa_receipt_sha256": "a"*64, "native_qa_file_count": 98}}
+        with (mock.patch.object(gate.oidc, "verify_candidate", side_effect=[
+                HTTPError(url, 503, "fixture", {}, None), response]) as stage,
+              mock.patch.object(gate, "retry_sleep") as sleep, mock.patch("builtins.print") as log):
+            self.assertEqual(gate.classify_and_verify(self.base, head, True,
+                             check_live=False, check_stage=True), "signed release PR")
+            self.assertEqual(stage.call_count, 2)
+            self.assertEqual(stage.call_args_list[0], stage.call_args_list[1])
+            sleep.assert_called_once_with(2)
+            log.assert_any_call("PR_STAGE_HTTP_FAILURE", "STAGING_HEALTH", 503, "attempt", 1, flush=True)
+
+    def test_oidc_http_failure_diagnostics_and_retry_bounds(self):
+        candidate = self.base_metadata
+        gateway = gate.oidc.GATEWAY + gate.oidc.PREFIX + "/health/build"
+        issuer = "https://pipelines.actions.githubusercontent.com/id?secret=NOT_LOGGED"
+        cases = ((gateway, 403, {}, 1, "STAGING_HEALTH"),
+                 (gateway, 429, {"Retry-After":"30"}, 1, "STAGING_HEALTH"),
+                 (gateway, 503, {}, 2, "STAGING_HEALTH"),
+                 (issuer, 502, {}, 2, "OIDC_TOKEN_MINT"),
+                 ("https://example.invalid/?secret=NOT_LOGGED", 503, {}, 1, "UNKNOWN"))
+        for url, code, headers, calls, phase in cases:
+            with (self.subTest(code=code, phase=phase),
+                mock.patch.object(gate.oidc, "verify_candidate",
+                    side_effect=lambda *a, **kw: (_ for _ in ()).throw(HTTPError(url, code, "fixture", headers, None))) as stage,
+                mock.patch.object(gate, "retry_sleep") as sleep, mock.patch("builtins.print") as log
+            ):
+                with self.assertRaises(HTTPError):
+                    gate.verify_stage_with_bounded_retry(candidate)
+                self.assertEqual(stage.call_count, calls)
+                self.assertEqual(sleep.call_count, calls-1)
+                log.assert_any_call("PR_STAGE_HTTP_FAILURE", phase, code, "attempt", 1, flush=True)
+                self.assertNotIn("NOT_LOGGED", str(log.call_args_list))
 
     def test_signed_pr_rejects_wrong_oidc_staging_candidate(self):
         self.release(191)

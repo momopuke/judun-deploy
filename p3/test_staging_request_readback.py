@@ -115,3 +115,45 @@ class StagingReadbackTest(unittest.TestCase):
         with patch.object(readback, "signed_target") as fetch, self.assertRaises(ValueError):
             readback.attest("main")
         fetch.assert_not_called()
+
+
+    def test_published_exact_target_reuses_prior_qa_but_never_claims_new_health(self):
+        signed = dict(target_artifact_id="fixture", target_build_instance_id="build",
+                      expected_display_version="v1.2.204", expected_source_tree_sha256="a"*64,
+                      expected_managed_file_count=98)
+        with (patch.object(readback, "signed_target", return_value=signed) as target,
+              patch.object(readback.agent, "request_commit", return_value=self.commit),
+              patch.object(readback.oidc, "verify_candidate") as live):
+            self.assertFalse(readback.requires_readback(self.commit, "false", signed))
+            target.assert_called_once_with(self.commit)
+            live.assert_not_called()
+
+    def test_unpublished_or_changed_pointer_keeps_original_readback(self):
+        signed = dict(target_artifact_id="fixture", target_build_instance_id="build",
+                      expected_display_version="v1.2.204", expected_source_tree_sha256="a"*64,
+                      expected_managed_file_count=98)
+        with patch.object(readback, "signed_target", return_value=signed) as target:
+            self.assertTrue(readback.requires_readback(self.commit, "true", signed))
+            target.assert_not_called()
+            for key, value in signed.items():
+                with self.subTest(key=key):
+                    self.assertTrue(readback.requires_readback(
+                        self.commit, "false", {**signed, key: "different"}))
+                    self.assertTrue(readback.requires_readback(
+                        self.commit, "false", {k:v for k,v in signed.items() if k != key}))
+
+    def test_published_reuse_rejects_bad_signature_supersession_and_scope(self):
+        signed = dict(target_artifact_id="fixture", target_build_instance_id="build",
+                      expected_display_version="v1.2.204", expected_source_tree_sha256="a"*64,
+                      expected_managed_file_count=98)
+        with (patch.object(readback, "signed_target", return_value=signed) as target,
+              patch.object(readback.agent, "request_commit", return_value="b"*40)):
+            with self.assertRaisesRegex(ValueError, "superseded"):
+                readback.requires_readback(self.commit, "false", signed)
+            with self.assertRaisesRegex(ValueError, "scope"):
+                readback.requires_readback(self.commit, "unknown", signed)
+            with self.assertRaisesRegex(ValueError, "commit"):
+                readback.requires_readback("main", "false", signed)
+            target.side_effect = ValueError("signature invalid")
+            with self.assertRaisesRegex(ValueError, "signature invalid"):
+                readback.requires_readback(self.commit, "false", signed)

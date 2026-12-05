@@ -32,6 +32,33 @@ def signed_target(commit):
     }
 
 
+def requires_readback(commit, pointer_changed, published):
+    """Keep the original two-pass QA observer only for an unpublished candidate.
+
+    The caller has already verified the signed production package. A matching
+    immutable stage manifest is not a new live attestation; formal publication
+    still requires the existing two-pass dual-site verifier.
+    """
+    if pointer_changed not in ("true", "false"):
+        raise ValueError("Invalid staging change scope")
+    if not re.fullmatch(r"[a-f0-9]{40}", commit):
+        raise ValueError("Invalid staging commit")
+    if pointer_changed == "true":
+        return True
+    target = signed_target(commit)
+    fields = ("target_artifact_id", "target_build_instance_id",
+              "expected_display_version", "expected_source_tree_sha256",
+              "expected_managed_file_count")
+    # All signed identities must match exactly; never infer equality from a version.
+    if any(k not in published or k not in target or
+           type(target[k]) is not type(published[k]) or target[k] != published[k]
+           for k in fields):
+        return True
+    if agent.request_commit(agent.fetch) != commit:
+        raise ValueError("The staging request was superseded")
+    return False
+
+
 def feature_readback(target, first, second, native):
     pending = {"feature_qa_status": "PENDING", "feature_receipt_sha256": "",
                "feature_plan_sha256": ""}
