@@ -23,6 +23,7 @@ JOBS = (
     ('offline_guard', 'JUDUN_OFFLINE_RESULT'),
     ('dual_site_minute_recheck', 'JUDUN_DUAL_RESULT'),
     ('maintenance_commission_readonly', 'JUDUN_MAINTENANCE_RESULT'),
+    ('qa_readonly_relay', 'JUDUN_QA_RELAY_RESULT'),
 )
 
 
@@ -73,6 +74,8 @@ def build_failure(run, attempt, sha, results):
     ]
     if results['maintenance_commission_readonly'] in ('failure', 'cancelled'):
         parts.extend(['', '**唯讀維護 HOLD：**先核對該次原簽署請求、有效期、不可變 Git 回執、原 OIDC 雙讀及證明上傳。缺少完整 proof 不得稱 PASS；取消或逾時不表示主機未執行，禁止直接重簽重送或啟用寫入操作。保留原 ledger，依已完成回執判定能否安全恢復。'])
+    if results['qa_readonly_relay'] in ('failure', 'cancelled'):
+        parts.extend(['', '**QA 續接 HOLD：**先核對原加密證據傳輸、目前受保護候選、原觀察器是否仍在途、是否已有指定候選 dispatch 或回執。只有確認同候選證據到達且沒有在途／完成的同一工作，才可依原唯讀入口續接。POST 結果不明不得盲重送；不得重播業務 QA、重簽、重部署或將傳輸成功視為發布批准。'])
     return marker, '\n'.join(parts) + '\n'
 
 

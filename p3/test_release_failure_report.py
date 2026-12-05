@@ -19,7 +19,8 @@ RESULTS = dict(original_signed_production='success',
                release_change_classification='success',
                offline_guard='success',
                dual_site_minute_recheck='failure',
-               maintenance_commission_readonly='skipped')
+               maintenance_commission_readonly='skipped',
+               qa_readonly_relay='skipped')
 
 
 class FailureReportTest(unittest.TestCase):
@@ -61,6 +62,29 @@ class FailureReportTest(unittest.TestCase):
         with self.assertRaisesRegex(module.ReportError, 'INVALID_JOB_LIST'):
             module.build_failure(RUN, '1', SHA, r)
 
+    def test_qa_relay_failure_and_cancel_are_reported_without_release_failure(self):
+        for status in ('failure','cancelled'):
+            r = {name: 'skipped' for name,_ in module.JOBS}
+            r['qa_readonly_relay'] = status
+            with self.subTest(status=status):
+                marker, body = module.build_failure(RUN,'1',SHA,r)
+                self.assertIn('qa_readonly_relay='+status,body)
+                self.assertIn('POST 結果不明不得盲重送',body)
+                self.assertIn('不得重播業務 QA',body)
+                self.assertNotIn('GITHUB_TOKEN',body)
+    def test_qa_relay_success_and_skip_do_not_raise_incident(self):
+        for status in ('success','skipped'):
+            r = {name:'skipped' for name,_ in module.JOBS}
+            r['qa_readonly_relay']=status
+            self.assertIsNone(module.build_failure(RUN,'1',SHA,r))
+    def test_workflow_wires_qa_relay_alert(self):
+        workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
+        report = workflow.split('  report-failed-release:',1)[1]
+        self.assertIn('needs: [qa-comment-relay,',report)
+        self.assertIn('JUDUN_QA_RELAY_RESULT: ${{ needs.qa-comment-relay.result }}',report)
+        self.assertNotIn('actions: write',report)
+        self.assertNotIn('id-token: write',report)
+
     def test_workflow_wires_maintenance_alert(self):
         workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
         report = workflow.split('  report-failed-release:', 1)[1]
@@ -76,7 +100,7 @@ class FailureReportTest(unittest.TestCase):
         report = workflow.split('  report-failed-release:', 1)[1]
         condition = next(line for line in report.splitlines() if line.startswith('    if:'))
         jobs = ('classify-push', 'verify', 'postrelease-guard-offline',
-                'postrelease-dual-site-recheck', 'maintenance-commission-readonly')
+                'postrelease-dual-site-recheck', 'maintenance-commission-readonly', 'qa-comment-relay')
         for job in jobs:
             for status in ('failure', 'cancelled'):
                 with self.subTest(job=job, status=status):
