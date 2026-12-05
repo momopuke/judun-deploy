@@ -200,8 +200,10 @@ def request_stage(base, candidate, plan_files, token, remote=REMOTE):
     if (type(number) is not int or number < 1 or pr.get("state") != "open"
             or pr.get("head", {}).get("sha") != head or pr.get("head", {}).get("ref") != ref
             or pr.get("head", {}).get("repo", {}).get("full_name") != REPO
-            or pr.get("base", {}).get("ref") != "main"):
-        raise ValueError("Staging request PR identity mismatch")
+            or pr.get("base", {}).get("ref") != "main"
+            or pr.get("base", {}).get("sha") != base
+            or main_ref() != base):
+        raise ValueError("Staging request PR identity mismatch or main changed")
     return {"candidate_commit":candidate, "state":"PR_OPEN_NOT_QA_APPROVAL",
             "pull_request":"https://github.com/"+REPO+"/pull/"+str(number)}
 

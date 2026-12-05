@@ -169,7 +169,7 @@ class StageTransferTests(unittest.TestCase):
                 self.assertEqual(body["base"], "main")
                 oid = sender.git("--git-dir", self.remote, "rev-parse", branch).decode().strip()
                 pr = {"number":1,"state":"open","head":{"sha":oid,"ref":branch.removeprefix("refs/heads/"),
-                      "repo":{"full_name":sender.REPO}},"base":{"ref":"main"}}
+                      "repo":{"full_name":sender.REPO}},"base":{"ref":"main","sha":self.base}}
                 created.append(pr)
                 return pr
             with patch.object(sender,"github",side_effect=api):
@@ -190,7 +190,7 @@ class StageTransferTests(unittest.TestCase):
                 return []
             oid=sender.git("--git-dir",self.remote,"rev-parse",branch).decode().strip()
             return {"number":2,"state":"open","head":{"sha":oid,"ref":branch.removeprefix("refs/heads/"),
-                    "repo":{"full_name":sender.REPO}},"base":{"ref":"main"}}
+                    "repo":{"full_name":sender.REPO}},"base":{"ref":"main","sha":self.base}}
         with patch.object(sender,"github",side_effect=api):
             result=sender.request_stage(self.base,candidate,plans,"fixture",self.remote)
         self.assertEqual(result["state"],"PR_OPEN_NOT_QA_APPROVAL")
@@ -220,5 +220,18 @@ class StageTransferTests(unittest.TestCase):
     def test_wrong_open_pr_rejected(self):
         candidate,plans=self.submit_fixture(True)
         with patch.object(sender,"github",return_value=[{"number":1,"state":"open","head":{"sha":"f"*40}}]):
+            with self.assertRaisesRegex(ValueError,"identity mismatch"):
+                sender.request_stage(self.base,candidate,plans,"fixture",self.remote)
+
+    def test_pr_returning_different_base_is_not_accepted(self):
+        candidate,plans=self.submit_fixture(True)
+        branch="refs/heads/stage/request-"+candidate
+        def api(method,path,token,body=None):
+            if method=="GET":
+                return []
+            oid=sender.git("--git-dir",self.remote,"rev-parse",branch).decode().strip()
+            return {"number":3,"state":"open","head":{"sha":oid,"ref":branch.removeprefix("refs/heads/"),
+                    "repo":{"full_name":sender.REPO}},"base":{"ref":"main","sha":"f"*40}}
+        with patch.object(sender,"github",side_effect=api):
             with self.assertRaisesRegex(ValueError,"identity mismatch"):
                 sender.request_stage(self.base,candidate,plans,"fixture",self.remote)
