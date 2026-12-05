@@ -22,10 +22,18 @@ on:
       - "ops/feature-qa-plans/**"
       - "ops/maintenance-request.json"
   workflow_dispatch:
+    inputs:
+      qa_candidate_commit:
+        description: "Exact current staging commit for read-only QA continuation; blank keeps full verification"
+        type: string
+        required: false
+        default: ""
 
 concurrency:
-  group: judun-production-verification-${{ github.ref }}
-  cancel-in-progress: true
+  # Explicit receipt continuation must never cancel an actual production
+  # verification. Serialize these read-only requests independently.
+  group: ${{ github.event_name == 'workflow_dispatch' && inputs.qa_candidate_commit != '' && 'judun-qa-readback' || format('judun-production-verification-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || inputs.qa_candidate_commit == '' }}
 
 permissions:
   contents: read
@@ -37,6 +45,7 @@ jobs:
     outputs:
       full_smoke: ${{ steps.scope.outputs.full_smoke }}
       control_only: ${{ steps.scope.outputs.control_only }}
+      qa_candidate: ${{ steps.scope.outputs.qa_candidate }}
       signed_release_changed: ${{ steps.scope.outputs.signed_release_changed }}
       staging_request_changed: ${{ steps.scope.outputs.staging_request_changed }}
       maintenance_only: ${{ steps.scope.outputs.maintenance_only }}
@@ -51,6 +60,7 @@ jobs:
           EVENT_KIND: ${{ github.event_name }}
           BEFORE_SHA: ${{ github.event.before }}
           HEAD_SHA: ${{ github.sha }}
+          QA_CANDIDATE_INPUT: ${{ inputs.qa_candidate_commit }}
         run: |
           python3 - <<'PY'
           import os, re, subprocess, json
@@ -59,8 +69,25 @@ jobs:
           full_smoke = False
           staging_changed = False
           maintenance_only = False
+          qa_candidate = ''
           if os.environ['EVENT_KIND'] == 'workflow_dispatch':
-              changed = True
+              qa_candidate = os.environ.get('QA_CANDIDATE_INPUT', '')
+              if qa_candidate:
+                  head = os.environ['HEAD_SHA']
+                  if (os.environ.get('GITHUB_REF') != 'refs/heads/main'
+                          or not re.fullmatch('[0-9a-f]{40}', head)
+                          or not re.fullmatch('[0-9a-f]{40}', qa_candidate)
+                          or subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, timeout=10).strip() != head):
+                      raise SystemExit('QA_CONTINUATION_INVALID_SCOPE')
+                  def unique(pairs):
+                      data = dict(pairs)
+                      if len(data) != len(pairs):
+                          raise ValueError('QA_CONTINUATION_DUPLICATE_POINTER')
+                      return data
+                  raw = subprocess.check_output(['git', 'show', head + ':ops/staging-request.json'], timeout=10)
+                  if not 0 < len(raw) <= 2048 or json.loads(raw, object_pairs_hook=unique) != {'candidate_commit': qa_candidate}:
+                      raise SystemExit('QA_CONTINUATION_SUPERSEDED')
+              changed = not qa_candidate
           else:
               before, head = os.environ['BEFORE_SHA'], os.environ['HEAD_SHA']
               if not re.fullmatch('[0-9a-f]{40}', head):
@@ -119,6 +146,7 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
               print('full_smoke=' + str(changed or full_smoke).lower(), file=f)
               print('control_only=' + str(control_only).lower(), file=f)
+              print('qa_candidate=' + qa_candidate, file=f)
               print('signed_release_changed=' + str(changed).lower(), file=f)
               print('staging_request_changed=' + str(staging_changed).lower(), file=f)
               print('maintenance_only=' + str(maintenance_only and not staging_changed).lower(), file=f)
@@ -126,7 +154,7 @@ jobs:
           PY
   verify:
     needs: [classify-push]
-    if: needs.classify-push.outputs.maintenance_only != 'true'
+    if: needs.classify-push.outputs.maintenance_only != 'true' && needs.classify-push.outputs.qa_candidate == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
@@ -161,7 +189,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Fail-closed postrelease and failure-report regression
-        if: needs.classify-push.outputs.control_only != 'true'
+        if: needs.classify-push.outputs.control_only != 'true' && needs.classify-push.outputs.qa_candidate == ''
         run: |
           python3 -m unittest discover -s p3 -p 'test_release_postcheck.py' -v
           python3 -m unittest discover -s p3 -p 'test_release_failure_report.py' -v
@@ -193,14 +221,18 @@ jobs:
         id: stage_request
         env:
           STAGING_REQUEST_CHANGED: ${{ needs.classify-push.outputs.staging_request_changed }}
+          QA_CANDIDATE: ${{ needs.classify-push.outputs.qa_candidate }}
         run: |
           python3 -I -B - <<'PY'
           import os, sys
           from pathlib import Path
           sys.path.insert(0, str(Path('p3').resolve()))
-          from staging_deploy_request import read_regular, request_commit
+          from staging_deploy_request import read_regular, request_commit, fetch
           pointer = Path('ops/staging-request.json')
           commit = request_commit(lambda _, limit: read_regular(pointer, limit))
+          exact = os.environ.get('QA_CANDIDATE', '')
+          if exact and (commit != exact or request_commit(fetch) != exact):
+              raise SystemExit('QA_CONTINUATION_SUPERSEDED')
           if commit:
               from staging_request_readback import requires_readback
               sys.path.insert(0, str(Path('.github/scripts').resolve()))
