@@ -181,7 +181,7 @@ class ReleasePullRequestGateTests(TestCase):
                  (issuer, 502, {}, 2, "OIDC_TOKEN_MINT"),
                  ("https://example.invalid/?secret=NOT_LOGGED", 503, {}, 1, "UNKNOWN"))
         for url, code, headers, calls, phase in cases:
-            with self.subTest(code=code, phase=phase), (
+            with (self.subTest(code=code, phase=phase),
                 mock.patch.object(gate.oidc, "verify_candidate",
                     side_effect=lambda *a, **kw: (_ for _ in ()).throw(HTTPError(url, code, "fixture", headers, None))) as stage,
                 mock.patch.object(gate.time, "sleep") as sleep, mock.patch("builtins.print") as log
