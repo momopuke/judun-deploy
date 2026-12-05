@@ -1,0 +1,13 @@
+{
+  "schema": "judun.staging-deploy.v1",
+  "base_snapshot": "JUDUN-1.2.204-CONFIRMED-SOURCE-PAID-READABILITY-20261204-086894300bd7974ae1504808ca1d0e892ab1e0b27c628e7fe8397db4c2444bfc",
+  "target": {
+    "version": "1.2.204",
+    "artifact_id": "JUDUN-1.2.204-SCORE-NOTICE-R1-20261205",
+    "build_instance_id": "1.2.204-SCORE-NOTICE-R1-20261205",
+    "source_tree_sha256": "a26206cfe529fc73a133db972a409efd236d3bc8d3165a94005c1033d0959529",
+    "file_count": 98
+  },
+  "cms_sha256": "d1cfc5d29a0399df0749a71a08a1398878d539a311843bd44f753c8f4d42d755",
+  "zip_sha256": "50e3fddfa7daa2e7495bc7d283b60b1981f595ba167e6169cce1371ad2011f79"
+}
