@@ -277,15 +277,15 @@ def publish_atomic(manifest, signature_b64, cms_b64, parsed, pubkey, token,
     ]
     tree_rows = []
     for name, content in items:
-        blob = github("POST", "/git/blobs", token, {
-            "content": base64.b64encode(content).decode(), "encoding": "base64"})
-        tree_rows.append({"path": name, "mode": "100644", "type": "blob",
-                          "sha": blob["sha"]})
+        oid = git_blob_oid(content)
+        if candidate is None:
+            blob = github("POST", "/git/blobs", token, {
+                "content": base64.b64encode(content).decode(), "encoding": "base64"})
+            if blob.get("sha") != oid:
+                deny("PUBLISH_BLOB_IDENTITY_MISMATCH")
+        tree_rows.append({"path": name, "mode": "100644", "type": "blob", "sha": oid})
     tree = github("POST", "/git/trees", token, {
         "base_tree": commit["tree"]["sha"], "tree": tree_rows})
-    for (_, content), row in zip(items, tree_rows, strict=True):
-        if row["sha"] != git_blob_oid(content):
-            deny("PUBLISH_BLOB_IDENTITY_MISMATCH")
     latest = github("GET", "/git/ref/heads/main", token)["object"]["sha"]
     if not isinstance(latest, str) or not re.fullmatch(r"[0-9a-f]{40}", latest):
         deny("PUBLISH_MAIN_REF_UNVERIFIED")

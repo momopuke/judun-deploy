@@ -18,7 +18,7 @@
 ## 2. 唯一正常流程
 
 1. 工程沿最新私有完整原始碼修正已確認需求，建置唯一候選，核對 ZIP、source tree、artifact、build instance、精確檔數及上一版基準，保存可覆核證據。先通過相關來源與回歸測試。
-2. 原受信簽章器簽測試候選清單；以既有 stage 專用公開 CMS 憑證加密。候選 immutable commit 提供 `staging/candidate.json`、`staging/candidate.json.sig.b64` 及 `staging/candidate.cms`；原 installer 核對簽章、CMS/ZIP SHA、基準 snapshot。經原受保護 PR **只改** `ops/staging-request.json` 指向候選完整 40 位 commit。此步是測試站請求，不是正式發布批准。
+2. 原受信簽章器簽測試候選清單；以既有 stage 專用公開 CMS 憑證加密。候選 immutable commit 提供 `staging/candidate.json`、`staging/candidate.json.sig.b64` 及 `staging/candidate.cms`；原 installer 核對簽章、CMS/ZIP SHA、基準 snapshot。從已有 Git 寫入權的發布工作區，在同候選簽章計畫合入 main 後執行 `python3 p3/staging_candidate_push.py SIGNED_STAGE.zip --base MAIN_SHA --expected-tree SOURCE_TREE --push`，以完整 CMS 傳輸一次。用輸出的候選 commit 核對原簽章；中斷後用相同參數續接。經原受保護 PR **只改** `ops/staging-request.json` 指向候選完整 40 位 commit。此步是測試站請求，不是正式發布批准。
 3. 原 `judun-staging-pull.timer`（每三分鐘檢查）、原 installer 及隔離快照機制自動拉取、切換或安全恢復。保留原 `judun-staging-isolated.service`、測試資料與 `test_unlock`。同候選已啟用時不重裝；過期基準、已失敗嘗試或切換中斷依原安全停止／恢復處理。取得綁定同候選的兩次健康回執。
 4. 獨立品管實測上傳、辨識確認、合理評分、Basic／ProMax 解鎖與付款權益、完整／精華報告與 PDF、Email（以實際驗收範圍為準）、資料遷移及回退。原 native QA 回執必須 PASS，精確檔數及 SHA 核對一致；v1.2.195 起原 feature policy 還要求全部既定專題測項、原簽章計畫及獨立簽章審查（按候選 source tree 綁定），包含 `vendor_markup`、`native_model_trace`、`preview_110`。若使用 V2 計畫，僅接受原簽章明定的模型路由及功能範圍。證據 READY 不等於獨立批准。QA 回執觀察器單次總等待上限 300 秒（含前置查驗及阻塞傳輸，正常每 30 秒觀察）；逾時立即 HOLD 並走原失敗回執／根因診斷，不能延長等待或自動重播業務 QA。此上限不是取消已授權執行中的業務測試，也不縮短原至少 60 秒的兩次驗證、已簽功能測試時限或獨立批准門檻。
 5. 獨立 QA 通過後，由原私有簽章器產生正式三檔：`channel/stable.json`、`channel/stable.json.sig.b64`、新唯一 CMS payload。正式清單綁定 source tree、檔數及私有 QA 回執原始 SHA256。原 `p3/direct_deploy_publish.py --publish --candidate-acceptance PATH` 核對原正式基準、包及回執後開 PR；開 PR 不等於批准部署。
