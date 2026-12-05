@@ -280,6 +280,12 @@ class FailureReportTest(unittest.TestCase):
         scenarios = (
             ({'p3/fixture.py': 'ok'}, 'valid', None),
             ({'ops/maintenance-request.json': 'new'}, 'valid', None),
+            ({'ops/staging-request.json':'new','ops/feature-qa-plans/'+'a'*64+'.json':'plan',
+              'ops/feature-qa-plans/'+'a'*64+'.json.sig.b64':'sig'}, 'valid', None),
+            ({'ops/staging-request.json':'new','ops/feature-qa-plans/'+'a'*64+'.json':'plan'},
+              'valid','STAGING_PLAN_POINTER_MUST_BE_ATOMIC'),
+            ({'ops/staging-request.json':'new','ops/feature-qa-plans/'+'a'*64+'.json':'plan',
+              'ops/feature-qa-plans/'+'b'*64+'.json.sig.b64':'sig'}, 'valid','STAGING_PLAN_POINTER_MUST_BE_ATOMIC'),
             ({'ops/maintenance-request.json': 'new', 'README.md': 'new'}, 'valid', 'MAINTENANCE_POINTER_MUST_BE_ONLY_CHANGE'),
             ({'channel/stable.json': 'new', 'README.md': 'new'}, 'valid', 'RELEASE_BOUNDARY_FAILURE'),
             ({'keys/new.pem': 'bad'}, 'valid', 'RELEASE_BOUNDARY_FAILURE'),

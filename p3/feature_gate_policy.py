@@ -35,14 +35,19 @@ def signed(raw,sig_b64,pub,pin):
     need(type(sig_b64) is bytes and 0<len(sig_b64)<=1024,'FEATURE_SIGNATURE_SIZE')
     sig=base64.b64decode(b''.join(sig_b64.split()),validate=True);verify_signature(raw,sig,pub,pin);return sig
 
-def verify(target,read_blob,public_key,attested,*,pin=ORIGINAL_PIN):
-    i=target_identity(target);p,ps,r,rs=paths(target);raw=read_blob(p,8192);signed(raw,read_blob(ps,1024),public_key,pin);plan=decode(raw)
+def verify_plan(target,raw,sig_b64,public_key,*,pin=ORIGINAL_PIN):
+    i=target_identity(target);signed(raw,sig_b64,public_key,pin);plan=decode(raw)
     scope=plan_scope(plan)
     need(plan['identity']==i,'FEATURE_PLAN_IDENTITY')
     checks=plan['checks'];need(type(checks) is list and 0<len(checks)<=len(ALLOWED) and all(type(x) is str and x in ALLOWED for x in checks) and len(set(checks))==len(checks),'FEATURE_PLAN_CHECKS')
     need(not (mandatory(i) or scope) or set(checks)==set(ALLOWED),'MANDATORY_ALL_CHECKS_REQUIRED')
     need('preview_110' not in checks or 'native_model_trace' in checks,'FEATURE_PLAN_DEPENDENCY')
     need(type(plan['target_model']) is str and re.fullmatch(r'gemini-[a-z0-9.-]{1,100}',plan['target_model']) and type(plan['max_preview_seconds']) is int and 30<=plan['max_preview_seconds']<=900,'FEATURE_PLAN_LIMITS')
+    return scope
+
+def verify(target,read_blob,public_key,attested,*,pin=ORIGINAL_PIN):
+    i=target_identity(target);p,ps,r,rs=paths(target);raw=read_blob(p,8192)
+    scope=verify_plan(target,raw,read_blob(ps,1024),public_key,pin=pin)
     n=attested.get('native_qa') or {};builds=attested.get('feature_qa_builds')
     need(n.get('native_qa_status')=='PASS' and hash_ok(n.get('native_qa_receipt_sha256')) and type(n.get('native_qa_file_count')) is int and n['native_qa_file_count']==i['count'],'FEATURE_NATIVE_REQUIRED')
     need(type(builds) is list and len(builds)==2 and all(type(b) is dict for b in builds),'FEATURE_OIDC_DOUBLE_READ_REQUIRED')

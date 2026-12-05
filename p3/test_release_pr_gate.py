@@ -38,7 +38,11 @@ class ReleasePullRequestGateTests(TestCase):
         pin = mock.patch.object(gate.release, "RELEASE_KEY_SHA256", hashlib.sha256(public).hexdigest())
         pin.start()
         self.addCleanup(pin.stop)
+        stage_pin = mock.patch.object(gate.stage, "KEY_SHA256", hashlib.sha256(public).hexdigest())
+        stage_pin.start()
+        self.addCleanup(stage_pin.stop)
         self.write(gate.KEY, public)
+        self.write(gate.STAGE_REQUEST, b'{"candidate_commit":null}\n')
         self.base_metadata = self.release(190)
         self.base = self.commit("Existing signed release")
 
@@ -75,6 +79,80 @@ class ReleasePullRequestGateTests(TestCase):
 
     def verify(self, head, *, base=None, same_repository=True):
         return gate.classify_and_verify(base or self.base, head, same_repository, check_live=False)
+
+    def stage_selection(self, *, bad_cms=False, bad_plan=False, missing_signature=False,
+                        wrong_plan_identity=False, extra=False, plan_registered=False):
+        tree = "f" * 64
+        identity = {"version":"1.2.204", "artifact_id":"JUDUN-1.2.204-FIXTURE",
+                    "build_instance_id":"1.2.204-FIXTURE", "source_tree_sha256":tree,
+                    "file_count":98}
+        cms = b"encrypted synthetic fixture"
+        manifest = {"schema":gate.stage.SCHEMA, "base_snapshot":"BASE-"+"b"*64,
+                    "target":identity, "cms_sha256":hashlib.sha256(cms).hexdigest(),
+                    "zip_sha256":"c"*64}
+        def sign(path, data):
+            self.write(path, data)
+            signature = subprocess.check_output(["openssl","pkeyutl","-sign","-inkey",self.key,
+                                                "-rawin","-in",path])
+            self.write(path+".sig.b64", base64.b64encode(signature))
+        gate.git("checkout","-qb","stage-candidate",self.base)
+        sign("staging/candidate.json",json.dumps(manifest).encode())
+        self.write("staging/candidate.cms",b"corrupt" if bad_cms else cms)
+        candidate = self.commit("Immutable candidate")
+        gate.git("checkout","main")
+        plan_path = "ops/feature-qa-plans/"+tree+".json"
+        plan_identity = {**identity}
+        plan_identity["count"] = plan_identity.pop("file_count")
+        if wrong_plan_identity:
+            plan_identity["source_tree_sha256"] = "e"*64
+        plan = {"schema":"judun.feature-qa-plan.v2","identity":plan_identity,
+                "checks":["vendor_markup","native_model_trace","preview_110"],
+                "target_model":"gemini-fixture","max_preview_seconds":110,
+                "model_policy":"functional_core_with_signed_routes",
+                "allowed_core_models":["gemini-fixture"]}
+        sign(plan_path,json.dumps(plan).encode())
+        if bad_plan:
+            (self.repo / plan_path).write_bytes((self.repo / plan_path).read_bytes()+b" ")
+        if missing_signature:
+            (self.repo / (plan_path+".sig.b64")).unlink()
+        if plan_registered:
+            self.base = self.commit("Existing registered plan")
+        self.write(gate.STAGE_REQUEST, json.dumps({"candidate_commit":candidate}).encode())
+        if extra:
+            self.write("README.md",b"unrelated")
+        return self.commit("Stage selection")
+
+    def test_atomic_stage_plan_pointer_uses_same_pinned_contract_without_business_qa(self):
+        head = self.stage_selection()
+        with mock.patch.object(gate.oidc,"verify_candidate") as qa:
+            self.assertEqual(self.verify(head),"staging selection PR")
+            qa.assert_not_called()
+        with self.assertRaisesRegex(ValueError,"STAGING_FORK_FORBIDDEN"):
+            self.verify(head,same_repository=False)
+
+    def test_pointer_only_recovery_reuses_registered_plan(self):
+        head = self.stage_selection(plan_registered=True)
+        self.assertEqual(self.verify(head),"staging selection PR")
+
+    def test_atomic_stage_selection_rejects_corrupt_cms(self):
+        with self.assertRaisesRegex(ValueError,"STAGING_CMS_SHA"):
+            self.verify(self.stage_selection(bad_cms=True))
+
+    def test_atomic_stage_selection_rejects_wrong_signed_identity(self):
+        with self.assertRaisesRegex(ValueError,"FEATURE_PLAN_IDENTITY"):
+            self.verify(self.stage_selection(wrong_plan_identity=True))
+
+    def test_atomic_stage_selection_rejects_tampered_plan(self):
+        with self.assertRaisesRegex(ValueError,"SIGNATURE_INVALID"):
+            self.verify(self.stage_selection(bad_plan=True))
+
+    def test_atomic_stage_selection_rejects_partial_plan(self):
+        with self.assertRaisesRegex(ValueError,"STAGING_FILE_SET"):
+            self.verify(self.stage_selection(missing_signature=True))
+
+    def test_atomic_stage_selection_rejects_mixed_changes(self):
+        with self.assertRaisesRegex(ValueError,"STAGING_FILE_SET"):
+            self.verify(self.stage_selection(extra=True))
 
     def test_signed_release_survives_unrelated_main_changes(self):
         gate.git("checkout", "-qb", "candidate", self.base)
