@@ -34,7 +34,7 @@ on:
 concurrency:
   # Explicit receipt continuation must never cancel an actual production
   # verification. Serialize these read-only requests independently.
-  group: ${{ github.event_name == 'issue_comment' && 'judun-qa-comment-relay' || (github.event_name == 'workflow_dispatch' && inputs.qa_candidate_commit != '' && 'judun-qa-readback' || format('judun-production-verification-{0}', github.ref)) }}
+  group: ${{ github.event_name == 'issue_comment' && (github.repository_id == '1404145305' && github.actor_id == '126347129' && github.event.issue.number == 22 && startsWith(github.event.comment.body, 'JUDUN_QA_RESUME ') && 'judun-qa-comment-relay' || format('judun-ignored-comment-{0}', github.run_id)) || (github.event_name == 'workflow_dispatch' && inputs.qa_candidate_commit != '' && 'judun-qa-readback' || format('judun-production-verification-{0}', github.ref)) }}
   cancel-in-progress: ${{ github.event_name != 'issue_comment' && (github.event_name != 'workflow_dispatch' || inputs.qa_candidate_commit == '') }}
 
 permissions:
