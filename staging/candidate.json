@@ -1,0 +1,13 @@
+{
+  "schema": "judun.staging-deploy.v1",
+  "base_snapshot": "JUDUN-1.2.204-SCORE-NOTICE-R1-20261205-a26206cfe529fc73a133db972a409efd236d3bc8d3165a94005c1033d0959529",
+  "target": {
+    "version": "1.2.204",
+    "artifact_id": "JUDUN-1.2.204-PREVIEW-PERFORMANCE-R3-20261205",
+    "build_instance_id": "1.2.204-PREVIEW-PERFORMANCE-R3-20261205",
+    "source_tree_sha256": "34962f3fdf40cdfca8379e2f34ac6e7f2dc0dfe4d94393c4d42961bfaf981625",
+    "file_count": 98
+  },
+  "cms_sha256": "03eaf01c7e7f6eb3a2813b309bce4117ff49ed20a2a62dc46be38eaacfe9017d",
+  "zip_sha256": "6e24233008da39d67828fcc6fdd6e0e9a5efdc116d5dcd52fc7df7a7e8b2c90f"
+}
