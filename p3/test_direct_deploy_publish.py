@@ -274,6 +274,8 @@ class SignedChannelPublisherTests(TestCase):
             self.assertEqual(pub.publish_atomic(
                 m, sig, cms, info, self.pubkey, "test-only", None),
                 result | {"candidate_commit": candidate_sha})
+        self.assertEqual(sum(method == "POST" and path == "/git/blobs"
+                             for method, path, _ in calls), 3)
         for endpoint in ("/git/refs", "/git/commits", "/pulls"):
             self.assertEqual(sum(method == "POST" and path == endpoint
                                  for method, path, _ in calls), 1)
