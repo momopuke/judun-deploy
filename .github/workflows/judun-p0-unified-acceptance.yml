@@ -261,7 +261,7 @@ jobs:
       - name: Validate public direct-deploy publisher and acceptance gate
         if: needs.release-boundary.outputs.pointer_only_push != 'true'
         run: |
-          python3 -m py_compile p3/direct_deploy_publish.py p3/release_pr_gate.py
+          python3 -m py_compile p3/direct_deploy_publish.py p3/release_pr_gate.py p3/live_smoke.py .github/scripts/verify_release.py
           python3 -m unittest discover -s p3 -p 'test_direct_deploy_publish.py' -v
           python3 -m unittest discover -s p3 -p 'test_release_pr_gate.py' -v
           python3 -m unittest discover -s p3 -p 'test_feature_gate_policy.py' -v
