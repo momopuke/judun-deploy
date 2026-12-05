@@ -5,6 +5,9 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from zipfile import ZipFile
+import feature_evidence as evidence
+import feature_gate_policy as policy
 from unittest import TestCase, mock
 
 import direct_deploy_publish as pub
@@ -647,3 +650,94 @@ class SignedChannelPublisherTests(TestCase):
                 pub.verify_published_channel(m, signature, cms, target,
                                              self.pubkey)
 
+
+    def signed_bundle(self, *, modify=None):
+        m,_,cms=self.sample()
+        info=json.loads(m)
+        acceptance=json.dumps({
+            "schema":"judun-candidate-acceptance-v1",
+            "release_id":info["release_id"],"base_artifact_id":info["base_artifact_id"],
+            "target_artifact_id":info["target_artifact_id"],"target_build_instance_id":info["target_build_instance_id"],
+            "payload_sha256":info["payload_sha256"],"source_tree_sha256":info["expected_source_tree_sha256"],
+            "managed_file_count":info["expected_managed_file_count"],
+            "checks":{k:{"status":"pass","evidence":"fixture"} for k in pub.CANDIDATE_CHECKS}}).encode()
+        m,sig,cms=self.sample(candidate_acceptance_sha256=sha256(acceptance).hexdigest())
+        info=json.loads(m)
+        review=json.dumps({"schema":"judun.feature-release-review.v1","status":"PASS",
+            "identity":policy.target_identity(info),"native_receipt_sha256":"b"*64,
+            "feature_receipt_sha256":"c"*64,"plan_sha256":"d"*64,
+            "candidate_acceptance_sha256":sha256(acceptance).hexdigest(),
+            "review_checks":{k:"e"*64 for k in evidence.REVIEW_CHECKS}}).encode()
+        msg=self.root/"review_msg"
+        msg.write_bytes(review)
+        rs=base64.b64encode(subprocess.check_output(["openssl","pkeyutl","-sign","-rawin",
+            "-inkey",str(self.root/"private.pem"),"-in",str(msg)]))
+        files=[("channel/stable.json",m),("channel/stable.json.sig.b64",sig),
+               (info["payload_path"],cms),("candidate_acceptance.json",acceptance),
+               ("feature_review.json",review),("feature_review.json.sig.b64",rs)]
+        path=self.root/"bundle.zip"
+        with ZipFile(path,"w") as z:
+            for name,data in (modify(files) if modify else files):
+                z.writestr(name,data)
+        return path,sha256(path.read_bytes()).hexdigest(),files,info
+
+    def test_signed_bundle_reads_original_six_files_without_extraction(self):
+        path,digest,files,info=self.signed_bundle()
+        with mock.patch.object(pub,"RELEASE_KEY_SHA256",sha256(self.pubkey.read_bytes()).hexdigest()):
+            m,sig,cms,parsed,review,rs=pub.read_signed_bundle(path,digest,self.pubkey)
+        self.assertEqual((m,sig,cms,review,rs),tuple(files[i][1] for i in (0,1,2,4,5)))
+        self.assertEqual(parsed,info)
+
+    def test_signed_bundle_rejects_duplicate_extra_and_mutated_private_receipt(self):
+        for change in (lambda f:f+[f[0]],lambda f:f[:-1]+[("../extra",b"x")],
+                       lambda f:[(n,b"changed" if n=="candidate_acceptance.json" else v) for n,v in f],
+                       lambda f:[(n,b"changed" if n=="feature_review.json" else v) for n,v in f]):
+            with self.subTest(change=change), mock.patch.object(pub,"RELEASE_KEY_SHA256",sha256(self.pubkey.read_bytes()).hexdigest()):
+                path,digest,_,_=self.signed_bundle(modify=change)
+                with self.assertRaises(ValueError):
+                    pub.read_signed_bundle(path,digest,self.pubkey)
+        path,digest,_,_=self.signed_bundle()
+        with self.assertRaisesRegex(ValueError,"SIGNED_PACKAGE_SHA_MISMATCH"):
+            pub.read_signed_bundle(path,"f"*64,self.pubkey)
+
+    def test_signed_bundle_check_cli_never_calls_network(self):
+        path,digest,_,info=self.signed_bundle()
+        options=["publisher","--signed-package",str(path),"--package-sha",digest,"--check-package",
+                 "--public-key",str(self.pubkey),"--expected-base-artifact",info["base_artifact_id"],
+                 "--expected-source-tree-sha256","a"*64]
+        with mock.patch("sys.argv",options), mock.patch.object(pub,"RELEASE_KEY_SHA256",sha256(self.pubkey.read_bytes()).hexdigest()), mock.patch.object(pub,"github") as git, mock.patch.object(pub,"live_get") as live:
+            self.assertEqual(pub.run(),0)
+            git.assert_not_called()
+            live.assert_not_called()
+
+    def test_signed_bundle_publish_requires_exact_registered_review_before_writes(self):
+        path,digest,files,info=self.signed_bundle()
+        manifest,sig,cms=map(lambda i:files[i][1],(0,1,2))
+        review,rs=files[4][1],files[5][1]
+        def get(method,endpoint,token,body=None,missing_ok=False):
+            self.assertEqual(method,"GET")
+            if endpoint=="/git/ref/heads/main": return {"object":{"sha":"a"*40}}
+            if endpoint.startswith("/contents/keys/"): return {"content":base64.b64encode(self.pubkey.read_bytes()).decode()}
+            if endpoint.startswith("/contents/channel/"): return {"content":base64.b64encode(manifest).decode()}
+            if endpoint.startswith("/contents/ops/feature-qa-reviews/"): return None
+            self.fail(endpoint)
+        with mock.patch.object(pub,"github",side_effect=get),mock.patch.object(pub,"RELEASE_KEY_SHA256",sha256(self.pubkey.read_bytes()).hexdigest()):
+            with self.assertRaisesRegex(ValueError,"REVIEW_REGISTRATION_REQUIRED"):
+                pub.publish_atomic(manifest,sig,cms,info,self.pubkey,"fixture",None,bundle_review=(review,rs))
+
+    def test_registered_bundle_requires_exact_pair_and_plan_binding(self):
+        _,_,files,info=self.signed_bundle()
+        review,rs=files[4][1],files[5][1]
+        p,ps,r,rs_path=policy.paths(info)
+        mapping={r:review,rs_path:rs,p:b"plan",ps:b"sig"}
+        def get(method,path,token,body=None,missing_ok=False):
+            self.assertEqual(method,"GET")
+            name=path.removeprefix("/contents/").split("?")[0]
+            data=mapping[name]
+            return {"content":base64.b64encode(data).decode()}
+        with mock.patch.object(pub,"github",side_effect=get),mock.patch.object(policy,"verify_plan",return_value={}):
+            with self.assertRaisesRegex(ValueError,"REVIEW_PLAN_MISMATCH"):
+                pub.verify_registered_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40)
+            mapping[r]=b"other"
+            with self.assertRaisesRegex(ValueError,"REGISTERED_REVIEW_MISMATCH"):
+                pub.verify_registered_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40)

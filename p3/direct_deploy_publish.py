@@ -16,6 +16,8 @@ import re
 import subprocess
 import tempfile
 import time
+import stat
+from zipfile import ZipFile, BadZipFile
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -55,6 +57,102 @@ def load(path, size):
     if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= size:
         deny("FILE_INVALID")
     return path.read_bytes()
+
+
+def read_signed_bundle(path, expected_sha, pubkey):
+    """Read the existing six-file signed private ZIP without extracting or signing."""
+    if not isinstance(expected_sha, str) or not HEX64.fullmatch(expected_sha):
+        deny("SIGNED_PACKAGE_SHA_REQUIRED")
+    if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= 32000000:
+        deny("SIGNED_PACKAGE_SIZE")
+    # Verify the same open file before reading entries. No archive paths are extracted.
+    with path.open("rb") as source:
+        h=hashlib.sha256()
+        total=0
+        for chunk in iter(lambda: source.read(1024*1024), b""):
+            total+=len(chunk)
+            if total>32000000:
+                deny("SIGNED_PACKAGE_SIZE")
+            h.update(chunk)
+        if h.hexdigest()!=expected_sha:
+            deny("SIGNED_PACKAGE_SHA_MISMATCH")
+        source.seek(0)
+        with ZipFile(source) as archive:
+            entries=archive.infolist()
+            if len(entries)!=6 or len({i.filename for i in entries})!=6:
+                deny("SIGNED_PACKAGE_FILE_SET")
+            index={i.filename:i for i in entries}
+            def read(name,limit):
+                item=index.get(name)
+                if (item is None or item.is_dir() or
+                    stat.S_IFMT(item.external_attr>>16) not in (0,stat.S_IFREG) or
+                    not 0<item.file_size<=limit):
+                    deny("SIGNED_PACKAGE_ENTRY")
+                with archive.open(item) as entry:
+                    data=entry.read(limit+1)
+                if len(data)!=item.file_size or len(data)>limit:
+                    deny("SIGNED_PACKAGE_ENTRY_SIZE")
+                return data
+            manifest=read("channel/stable.json",8192)
+            metadata=json.loads(manifest)
+            payload=metadata.get("payload_path") if isinstance(metadata,dict) else None
+            if not isinstance(payload,str) or not PAYLOAD_PATH.fullmatch(payload):
+                deny("SIGNED_PACKAGE_PAYLOAD_PATH")
+            if set(index)!={"channel/stable.json","channel/stable.json.sig.b64",payload,
+                           "candidate_acceptance.json","feature_review.json","feature_review.json.sig.b64"}:
+                deny("SIGNED_PACKAGE_FILE_SET")
+            signature=read("channel/stable.json.sig.b64",1024)
+            cms=read(payload,30000000)
+            acceptance=read("candidate_acceptance.json",32768)
+            review=read("feature_review.json",8192)
+            review_sig=read("feature_review.json.sig.b64",1024)
+        source.seek(0)
+        # Detect concurrent mutation of the private archive before using any bytes.
+        check=hashlib.sha256()
+        total=0
+        for chunk in iter(lambda: source.read(1024*1024),b""):
+            total+=len(chunk)
+            if total>32000000:
+                deny("SIGNED_PACKAGE_SIZE")
+            check.update(chunk)
+        if check.hexdigest()!=expected_sha:
+            deny("SIGNED_PACKAGE_CHANGED")
+    parsed=parse_signed_manifest(manifest,signature,cms,pubkey)
+    check_candidate_receipt(parsed,acceptance)
+    import feature_evidence
+    import feature_gate_policy
+    feature_evidence.verify_review_document(
+        review,base64.b64decode(b"".join(review_sig.split()),validate=True),
+        load(pubkey,4096),feature_gate_policy.target_identity(parsed),
+        parsed["candidate_acceptance_sha256"],pin=RELEASE_KEY_SHA256)
+    return manifest,signature,cms,parsed,review,review_sig
+
+
+def verify_registered_bundle_review(parsed, review, review_sig, pubkey, token, head):
+    """Preflight the exact signed pair already registered on protected main.
+    This never substitutes for the live OIDC proof in the original release gate.
+    """
+    import feature_gate_policy as policy
+    import feature_evidence as evidence
+    p,ps,r,rs=policy.paths(parsed)
+    def read(path, limit):
+        raw=github("GET","/contents/"+path+"?ref="+head,token,missing_ok=True)
+        if raw is None:
+            deny("SIGNED_PACKAGE_REVIEW_REGISTRATION_REQUIRED")
+        data=_github_contents(raw)
+        if not 0<len(data)<=limit:
+            deny("SIGNED_PACKAGE_CONTROL_SIZE")
+        return data
+    registered,registered_sig=read(r,8192),read(rs,1024)
+    if (registered,registered_sig)!=(review,review_sig):
+        deny("SIGNED_PACKAGE_REGISTERED_REVIEW_MISMATCH")
+    plan=read(p,8192)
+    scope=policy.verify_plan(parsed,plan,read(ps,1024),load(pubkey,4096),pin=RELEASE_KEY_SHA256)
+    doc=evidence.json_strict(review)
+    if (doc["plan_sha256"]!=hashlib.sha256(plan).hexdigest() or
+        (doc["schema"]=="judun.feature-release-review.v2") !=
+        (scope.get("model_policy")==policy.FUNCTIONAL_POLICY)):
+        deny("SIGNED_PACKAGE_REVIEW_PLAN_MISMATCH")
 
 
 def parse_signed_manifest(raw, sig_b64, cms_b64, pubkey):
@@ -227,7 +325,7 @@ def _github_contents(raw):
 
 
 def publish_atomic(manifest, signature_b64, cms_b64, parsed, pubkey, token,
-                   check_current_live):
+                   check_current_live, *, bundle_review=None):
     """Submit one candidate commit for review; never write the main ref."""
     ref = github("GET", "/git/ref/heads/main", token)
     head = ref["object"]["sha"]
@@ -237,6 +335,8 @@ def publish_atomic(manifest, signature_b64, cms_b64, parsed, pubkey, token,
     key_file = github("GET", "/contents/keys/release_signing_public.pem?ref=" + head, token)
     if _github_contents(key_file) != load(pubkey, 4096):
         deny("PUBLISH_KEY_NOT_PINNED_TO_MAIN")
+    if bundle_review is not None:
+        verify_registered_bundle_review(parsed,*bundle_review,pubkey,token,head)
     # The exact signed release may already have been merged while the
     # caller lost its response. Reconcile before checking the old live base
     # or writing Git objects; a channel match alone is not enough.
@@ -300,6 +400,8 @@ def publish_atomic(manifest, signature_b64, cms_b64, parsed, pubkey, token,
     if latest != head:
         def read_file(path):
             return _github_contents(github("GET", f"/contents/{path}?ref={latest}", token))
+        if bundle_review is not None:
+            verify_registered_bundle_review(parsed,*bundle_review,pubkey,token,latest)
         if (read_file("channel/stable.json") != _github_contents(channel)
                 or read_file("keys/release_signing_public.pem") != load(pubkey, 4096)
                 or github("GET", "/contents/" + parsed["payload_path"] + "?ref=" + latest,
@@ -415,7 +517,8 @@ def check_candidate_receipt(target, receipt):
     digest = expected_candidate_receipt(target)
     if hashlib.sha256(receipt).hexdigest() != digest:
         deny("CANDIDATE_ACCEPTANCE_SHA_MISMATCH")
-    data = json.loads(receipt)
+    from feature_evidence import json_strict
+    data = json_strict(receipt)
     count, tree = expected_target_integrity(target)
     expected = {
         "schema": "judun-candidate-acceptance-v1",
@@ -428,7 +531,8 @@ def check_candidate_receipt(target, receipt):
         "managed_file_count": count,
     }
     if (not isinstance(data, dict)
-            or any(data.get(key) != value for key, value in expected.items())):
+            or any(type(data.get(key)) is not type(value) or data.get(key) != value
+                   for key, value in expected.items())):
         deny("CANDIDATE_ACCEPTANCE_IDENTITY_MISMATCH")
     checks = data.get("checks")
     if not isinstance(checks, dict) or not CANDIDATE_CHECKS <= checks.keys():
@@ -540,8 +644,11 @@ def verify_dual_site_oidc(target):
 
 def run():
     ap = argparse.ArgumentParser(description="JUDUN one-command signed channel publisher")
-    for name in ("manifest", "signature", "payload", "public-key"):
-        ap.add_argument("--" + name, required=True, type=Path)
+    for name in ("manifest", "signature", "payload"):
+        ap.add_argument("--" + name, type=Path)
+    ap.add_argument("--public-key",required=True,type=Path)
+    ap.add_argument("--signed-package",type=Path,help="Existing private six-file signed ZIP")
+    ap.add_argument("--package-sha",help="Exact original ZIP SHA-256")
     ap.add_argument("--expected-base-artifact", required=True)
     ap.add_argument("--expected-source-tree-sha256", required=True)
     ap.add_argument("--candidate-acceptance", type=Path,
@@ -551,22 +658,41 @@ def run():
                            help="Open a signed release PR without merging or deploying")
     operation.add_argument("--verify-published", action="store_true",
                            help="Read back a previously published signed channel and check the VPS")
+    operation.add_argument("--check-package",action="store_true",
+                           help="Offline original signed ZIP check only; not live QA or publication")
     a = ap.parse_args()
+    if a.signed_package:
+        if any((a.manifest,a.signature,a.payload,a.candidate_acceptance)) or not a.package_sha:
+            ap.error("Signed ZIP requires --package-sha and cannot mix separate input files")
+        if a.verify_published:
+            ap.error("Use --check-package or --publish with signed ZIP; explicit live readback uses original mode")
+    elif a.package_sha or a.check_package or not all((a.manifest,a.signature,a.payload)):
+        ap.error("Supply either all original separate files or the signed ZIP")
     try:
         if not HEX64.fullmatch(a.expected_source_tree_sha256):
             deny("EXPECTED_TREE_SHA_REQUIRED")
-        manifest = load(a.manifest, 8192)
-        sig = load(a.signature, 1024)
-        cms = load(a.payload, 30000000)
         if hashlib.sha256(load(a.public_key, 4096)).hexdigest() != RELEASE_KEY_SHA256:
             deny("PINNED_RELEASE_KEY_MISMATCH")
-        parsed = parse_signed_manifest(manifest, sig, cms, a.public_key)
+        bundle_review = None
+        if a.signed_package:
+            manifest,sig,cms,parsed,review,review_sig=read_signed_bundle(a.signed_package,a.package_sha,a.public_key)
+            bundle_review=(review,review_sig)
+            print("SIGNED_PACKAGE_DOCUMENTS_VERIFIED_NOT_LIVE_QA",flush=True)
+        else:
+            manifest = load(a.manifest, 8192)
+            sig = load(a.signature, 1024)
+            cms = load(a.payload, 30000000)
+            parsed = parse_signed_manifest(manifest, sig, cms, a.public_key)
         if parsed["base_artifact_id"] != a.expected_base_artifact:
             deny("EXPECTED_BASE_ARTIFACT")
         expected_target_integrity(parsed)
-        if a.publish and not a.candidate_acceptance:
+        if a.check_package:
+            return 0
+        if a.publish and not a.candidate_acceptance and bundle_review is None:
             deny("CANDIDATE_ACCEPTANCE_FILE_REQUIRED")
-        if a.candidate_acceptance:
+        if bundle_review is not None:
+            pass  # Already checked exact private receipt and original review signature above.
+        elif a.candidate_acceptance:
             check_candidate_receipt(parsed, load(a.candidate_acceptance, 32768))
             print("CANDIDATE_ACCEPTANCE_IDENTITY_PASS", flush=True)
         elif not a.verify_published and expected_candidate_receipt(parsed, allow_v189=True):
@@ -603,13 +729,14 @@ def run():
         # candidate staging using GitHub OIDC before any merge is possible.
         # A Sites-wide SIWC bypass token is not needed in the private builder.
         print("STAGING_PROOF_REQUIRED_BY_PROTECTED_PR_GATE", flush=True)
-        request = publish_atomic(manifest, sig, cms, parsed, a.public_key, token, check)
+        opts = {"bundle_review":bundle_review} if bundle_review is not None else {}
+        request = publish_atomic(manifest, sig, cms, parsed, a.public_key, token, check, **opts)
         if request.get("state") == "SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED":
             print("DIRECT_DEPLOY_SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED", json.dumps(request), flush=True)
         else:
             print("DIRECT_DEPLOY_RELEASE_PR_OPENED_NOT_DEPLOYED", json.dumps(request), flush=True)
         return 0
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, OSError, BadZipFile, RuntimeError) as exc:
         msg = str(exc)
         print(msg if msg.startswith("DIRECT_DEPLOY_") else "DIRECT_DEPLOY_BLOCKED")
         return 2
