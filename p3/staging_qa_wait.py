@@ -113,7 +113,9 @@ def terminal_hold(raw, ref, commit, tree, plan_sha, receipt_sha, *, functional=F
         # Negative-only evidence, scoped to the exact signed V2 plan. An
         # allowed fallback or different paid-theme route is not a failure.
         codes = {'CORE_TRACE','CONFIGURED_MODEL_NOT_PROVEN','CORE_MODEL_NOT_ALLOWED',
-                 'CORE_FALLBACK_NOT_PROVEN','FRESH_CORE_MODEL_NOT_PROVEN'}
+                 'CORE_FALLBACK_NOT_PROVEN','FRESH_CORE_MODEL_NOT_PROVEN',
+                 'PREVIEW_COMPLETE_WITHOUT_TIMELY_RECEIPT','PREVIEW_PARTIAL_WITHOUT_TIMELY_RECEIPT',
+                 'PREVIEW_FAILED_WITHOUT_TIMELY_RECEIPT'}
         return d['code'] if type(d['code']) is str and d['code'] in codes else None
     t=d['trace_counts']
     if type(t) is not dict or set(t)!={'configured_target','core_target','core_no_fallback','paid_present','paid_target','paid_no_fallback'}:
