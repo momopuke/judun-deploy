@@ -1,0 +1,41 @@
+name: Judun v204 encrypted staging candidate assembly
+on:
+  push:
+    branches:
+      - stage/v204-r3-transfer-20261205-34962f3fdf40
+permissions:
+  contents: write
+jobs:
+  assemble-stage-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: true
+      - name: Verify exact CMS chunks and original Ed25519 signature
+        run: python3 stage-transfer/v204/assemble.py
+      - name: Publish immutable signed stage-only candidate
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          BASE=4d1a62f7954e4b50e9c39c8e33164187ad8e0d01
+          BRANCH=stage/candidate-af27c2502c77a6d2435314d61f73844a08173b132d6b0b75d38103100bf9081c
+          git fetch --no-tags origin refs/heads/main --depth=1
+          test "$(git rev-parse FETCH_HEAD)" = "$BASE"
+          if git ls-remote --exit-code --heads origin "refs/heads/$BRANCH" >/dev/null; then
+            echo 'STOP:JUDUN_CANDIDATE_BRANCH_ALREADY_EXISTS'
+            exit 1
+          fi
+          git switch --detach "$BASE"
+          git switch -c "$BRANCH"
+          mkdir -p staging
+          cp "$RUNNER_TEMP/candidate.cms" staging/candidate.cms
+          cp "$RUNNER_TEMP/candidate.json" staging/candidate.json
+          cp "$RUNNER_TEMP/candidate.json.sig.b64" staging/candidate.json.sig.b64
+          test "$(sha256sum staging/candidate.cms | cut -d' ' -f1)" = 03eaf01c7e7f6eb3a2813b309bce4117ff49ed20a2a62dc46be38eaacfe9017d
+          git add staging/candidate.cms staging/candidate.json staging/candidate.json.sig.b64
+          git -c user.name='judun-stage-ci' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Prepare v1.2.204 R3 immutable signed encrypted staging candidate'
+          git push origin "HEAD:refs/heads/$BRANCH"
+          echo "JUDUN_V204_SIGNED_STAGE_CANDIDATE_PUSH_PASS $(git rev-parse HEAD)"
