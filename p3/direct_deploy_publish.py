@@ -237,8 +237,16 @@ def publish_atomic(manifest, signature_b64, cms_b64, parsed, pubkey, token,
     key_file = github("GET", "/contents/keys/release_signing_public.pem?ref=" + head, token)
     if _github_contents(key_file) != load(pubkey, 4096):
         deny("PUBLISH_KEY_NOT_PINNED_TO_MAIN")
+    # The exact signed release may already have been merged while the
+    # caller lost its response. Reconcile before checking the old live base
+    # or writing Git objects; a channel match alone is not enough.
+    channel_bytes = _github_contents(channel)
+    if channel_bytes == manifest:
+        published = verify_published_channel(manifest, signature_b64, cms_b64, parsed, pubkey, token)
+        return {"published_commit": published,
+                "state": "SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED"}
     try:
-        installed = json.loads(_github_contents(channel))
+        installed = json.loads(channel_bytes)
     except (UnicodeError, ValueError):
         deny("INSTALLED_CHANNEL_UNVERIFIED")
     if installed.get("target_artifact_id") != parsed["base_artifact_id"]:
@@ -269,7 +277,7 @@ def publish_atomic(manifest, signature_b64, cms_b64, parsed, pubkey, token,
         parents = [head]
     commit = github("GET", "/git/commits/" + parent, token)
     if check_current_live is not None:
-        check_current_live()  # check again immediately before forming commit
+        check_current_live()  # one live-base check immediately before Git writes
     items = [
         (parsed["payload_path"], cms_b64),
         ("channel/stable.json.sig.b64", signature_b64),
@@ -347,13 +355,13 @@ def verify_published_channel(manifest, signature_b64, cms_b64, target, pubkey, t
     Never retries a Git write. Exact original signed bytes must already exist
     on main as one commit. This does NOT assert that VPS deployment succeeded.
     """
-    key_file = github("GET", "/contents/keys/release_signing_public.pem?ref=main", token)
-    if _github_contents(key_file) != load(pubkey, 4096):
-        deny("RECOVERY_PINNED_KEY_CHANGED")
     ref = github("GET", "/git/ref/heads/main", token)
     head = ref.get("object", {}).get("sha")
     if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
         deny("RECOVERY_MAIN_REF_UNVERIFIED")
+    key_file = github("GET", "/contents/keys/release_signing_public.pem?ref=" + head, token)
+    if _github_contents(key_file) != load(pubkey, 4096):
+        deny("RECOVERY_PINNED_KEY_CHANGED")
     latest = github("GET", "/contents/channel/stable.json?ref=" + head, token)
     if _github_contents(latest) != manifest:
         deny("RECOVERY_SIGNED_CHANNEL_MISMATCH")
@@ -375,6 +383,8 @@ def verify_published_channel(manifest, signature_b64, cms_b64, target, pubkey, t
         if (item.get("sha") != git_blob_oid(content)
                 or item.get("type") != "blob" or item.get("mode") != "100644"):
             deny("RECOVERY_SIGNED_BYTES_NOT_IN_SAME_COMMIT")
+    if github("GET", "/git/ref/heads/main", token).get("object", {}).get("sha") != head:
+        deny("RECOVERY_MAIN_CHANGED")
     return head
 
 
@@ -581,8 +591,8 @@ def run():
             if (ready.get("status") != "ready"
                     or ready.get("version") != parsed["base_artifact_id"].split("-")[1]):
                 deny("LIVE_BASE_READINESS_MISMATCH")
-        check()
         if not a.publish:
+            check()
             print("DIRECT_DEPLOY_SIGNED_PREFLIGHT_PASS; NO_PUBLICATION")
             return 0
         token = os.environ.get("GITHUB_TOKEN", "")
@@ -594,7 +604,10 @@ def run():
         # A Sites-wide SIWC bypass token is not needed in the private builder.
         print("STAGING_PROOF_REQUIRED_BY_PROTECTED_PR_GATE", flush=True)
         request = publish_atomic(manifest, sig, cms, parsed, a.public_key, token, check)
-        print("DIRECT_DEPLOY_RELEASE_PR_OPENED_NOT_DEPLOYED", json.dumps(request), flush=True)
+        if request.get("state") == "SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED":
+            print("DIRECT_DEPLOY_SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED", json.dumps(request), flush=True)
+        else:
+            print("DIRECT_DEPLOY_RELEASE_PR_OPENED_NOT_DEPLOYED", json.dumps(request), flush=True)
         return 0
     except (ValueError, KeyError, TypeError) as exc:
         msg = str(exc)

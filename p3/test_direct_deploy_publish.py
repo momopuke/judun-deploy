@@ -297,22 +297,52 @@ class SignedChannelPublisherTests(TestCase):
             mock.patch.object(pub, "RELEASE_KEY_SHA256",
                               sha256(self.pubkey.read_bytes()).hexdigest()),
             mock.patch.object(pub, "check_candidate_receipt") as qa,
-            mock.patch.object(pub, "check_live"),
-            mock.patch.object(pub, "live_get", return_value={"status": "ready", "version": "1.2.126"}),
+            mock.patch.object(pub, "check_live") as live_check,
+            mock.patch.object(pub, "live_get", return_value={"status": "ready", "version": "1.2.126"}) as live_get,
             mock.patch.object(pub, "verify_staging_live",
                               side_effect=ValueError("Sites owner token must not be used")) as stage,
             mock.patch.object(pub, "publish_atomic",
-                              return_value={"pull_request": "synthetic"}) as publish,
+                              side_effect=lambda *args: (args[-1](), {"pull_request": "synthetic"})[1]) as publish,
             mock.patch.object(pub, "verify_dual_site") as post_merge,
             mock.patch("builtins.print") as output,
         ):
             self.assertEqual(pub.run(), 0)
             qa.assert_called_once()
             publish.assert_called_once()
+            live_check.assert_called_once()
+            self.assertEqual(live_get.call_count, 3)
             stage.assert_not_called()
             post_merge.assert_not_called()
             output.assert_any_call("STAGING_PROOF_REQUIRED_BY_PROTECTED_PR_GATE", flush=True)
             self.assertEqual(output.call_args.args[0], "DIRECT_DEPLOY_RELEASE_PR_OPENED_NOT_DEPLOYED")
+
+    def test_cli_publish_resume_is_not_live_acceptance(self):
+        m, sig, cms = self.sample()
+        info = json.loads(m)
+        options = ["publisher", "--publish", "--public-key", str(self.pubkey),
+                   "--expected-base-artifact", info["base_artifact_id"],
+                   "--expected-source-tree-sha256", info["expected_source_tree_sha256"]]
+        for name, value in (("manifest", m), ("signature", sig), ("payload", cms),
+                            ("candidate-acceptance", b"private synthetic receipt")):
+            path = self.root / ("resume-" + name)
+            path.write_bytes(value)
+            options.extend(["--" + name, str(path)])
+        with (
+            mock.patch("sys.argv", options),
+            mock.patch.dict(pub.os.environ, {"GITHUB_TOKEN": "synthetic-git"}),
+            mock.patch.object(pub, "RELEASE_KEY_SHA256", sha256(self.pubkey.read_bytes()).hexdigest()),
+            mock.patch.object(pub, "check_candidate_receipt") as qa,
+            mock.patch.object(pub, "live_get", side_effect=AssertionError("not a new publication")) as live,
+            mock.patch.object(pub, "publish_atomic", return_value={
+                "published_commit": "a"*40, "state": "SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED"}),
+            mock.patch.object(pub, "verify_dual_site_oidc") as dual,
+            mock.patch("builtins.print") as output,
+        ):
+            self.assertEqual(pub.run(), 0)
+            qa.assert_called_once()
+            live.assert_not_called()
+            dual.assert_not_called()
+            self.assertEqual(output.call_args.args[0], "DIRECT_DEPLOY_SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED")
 
     def test_cli_verify_published_uses_oidc_not_sites_bypass(self):
         m, sig, cms = self.sample()
@@ -553,7 +583,7 @@ class SignedChannelPublisherTests(TestCase):
         with mock.patch.object(pub, "github", side_effect=read_only):
             self.assertEqual(pub.verify_published_channel(
                 m, signature, cms, target, self.pubkey), "a"*40)
-        self.assertEqual(len(observed), 5)
+        self.assertEqual(len(observed), 6)
         # Any replaced CMS bytes must prevent a false-positive recovery.
         with mock.patch.object(pub, "github", side_effect=read_only):
             with self.assertRaisesRegex(
@@ -561,6 +591,43 @@ class SignedChannelPublisherTests(TestCase):
                 pub.verify_published_channel(
                     m, signature, base64.b64encode(b"wrong cms"), target,
                     self.pubkey)
+        # The normal publish command itself recognizes an exact merged
+        # channel without any Git write or old-base live check.
+        check = mock.Mock(side_effect=AssertionError("old base must not be checked"))
+        with mock.patch.object(pub, "github", side_effect=read_only):
+            result = pub.publish_atomic(m, signature, cms, target, self.pubkey, "test-only", check)
+        self.assertEqual(result, {"published_commit": "a"*40,
+                                  "state": "SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED"})
+        check.assert_not_called()
+        with mock.patch.object(pub, "github", side_effect=read_only):
+            with self.assertRaisesRegex(ValueError, "DIRECT_DEPLOY_RECOVERY_SIGNED_BYTES_NOT_IN_SAME_COMMIT"):
+                pub.publish_atomic(m, signature, b"wrong cms", target, self.pubkey, "test-only", check)
+        check.assert_not_called()
+
+    def test_recovery_requires_a_stable_main_ref(self):
+        m, signature, cms = self.sample()
+        target = json.loads(m)
+        expected = {target["payload_path"]: cms, "channel/stable.json.sig.b64": signature,
+                    "channel/stable.json": m}
+        refs = iter(("a"*40, "c"*40))
+        def changing(method, endpoint, token, body=None, missing_ok=False):
+            self.assertEqual(method, "GET")
+            if endpoint == "/git/ref/heads/main":
+                return {"object": {"sha": next(refs)}}
+            if endpoint == "/contents/keys/release_signing_public.pem?ref=" + "a"*40:
+                return {"content": base64.b64encode(self.pubkey.read_bytes()).decode()}
+            if endpoint == "/contents/channel/stable.json?ref=" + "a"*40:
+                return {"content": base64.b64encode(m).decode()}
+            if endpoint == "/git/commits/" + "a"*40:
+                return {"tree": {"sha": "b"*40}}
+            if endpoint == "/git/trees/" + "b"*40 + "?recursive=1":
+                return {"truncated": False, "tree": [
+                    {"path": name, "sha": pub.git_blob_oid(raw), "type": "blob", "mode": "100644"}
+                    for name, raw in expected.items()]}
+            raise AssertionError(endpoint)
+        with mock.patch.object(pub, "github", side_effect=changing):
+            with self.assertRaisesRegex(ValueError, "DIRECT_DEPLOY_RECOVERY_MAIN_CHANGED"):
+                pub.verify_published_channel(m, signature, cms, target, self.pubkey)
 
     def test_interrupted_recovery_rejects_wrong_channel_without_git_writes(self):
         m, signature, cms = self.sample()
