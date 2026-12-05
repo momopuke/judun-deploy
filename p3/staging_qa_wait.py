@@ -337,7 +337,6 @@ def main(commit, *, check_only=False, resume=False):
     import stage_oidc_client as oidc
     import staging_deploy_request as agent
     import feature_gate_policy as policy
-    from feature_qa_contract import decode
     target = rb.signed_target(commit)
     paths = policy.paths(target)
     plan_sha = None
@@ -345,16 +344,10 @@ def main(commit, *, check_only=False, resume=False):
     if policy.required(target, lambda p: Path(p).is_file()):
         raw = Path(paths[0]).read_bytes()
         need(0 < len(raw) <= 8192, 'QA_WAIT_PLAN_SIZE')
-        policy.signed(raw, Path(paths[1]).read_bytes(), Path('keys/release_signing_public.pem').read_bytes(), policy.ORIGINAL_PIN)
-        plan = decode(raw)
-        need(type(plan) is dict and plan.get('schema') in ('judun.feature-qa-plan.v1','judun.feature-qa-plan.v2')
-             and plan.get('identity') == policy.target_identity(target), 'QA_WAIT_PLAN_IDENTITY')
-        functional = plan['schema']=='judun.feature-qa-plan.v2'
-        if functional:
-            # Requires the reviewed V2 contract to be installed. No permissive
-            # fallback to V1 when the updated validator is unavailable.
-            from feature_qa_contract import plan_scope
-            need(plan_scope(plan).get('model_policy')=='functional_core_with_signed_routes','QA_WAIT_FUNCTIONAL_SCOPE')
+        scope = policy.verify_plan(target, raw, Path(paths[1]).read_bytes(),
+                                   Path('keys/release_signing_public.pem').read_bytes(),
+                                   pin=policy.ORIGINAL_PIN)
+        functional = scope.get('model_policy') == policy.FUNCTIONAL_POLICY
         plan_sha = hashlib.sha256(raw).hexdigest()
     initial_path = Path(os.environ['RUNNER_TEMP']) / 'judun-staging-readback.json'
     ready_path = Path(os.environ['RUNNER_TEMP']) / 'judun-staging-qa-ready.json'

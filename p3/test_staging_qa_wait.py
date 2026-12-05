@@ -245,7 +245,7 @@ class CheckOnlyHoldTests(unittest.TestCase):
         from unittest.mock import patch
         raw=b'{"fixture":true}'
         plan_sha=hashlib.sha256(raw).hexdigest()
-        signed=Mock()
+        verify_plan=Mock(return_value={})
         for code,expected,resume in [('MODEL_TARGET_NOT_PROVEN','TERMINAL_HOLD_MODEL_TARGET_NOT_PROVEN',False),(None,'PENDING',False),('MODEL_TARGET_NOT_PROVEN','TERMINAL_HOLD_MODEL_TARGET_NOT_PROVEN',True)]:
             with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp)
@@ -258,8 +258,9 @@ class CheckOnlyHoldTests(unittest.TestCase):
                     'staging_request_readback':SimpleNamespace(signed_target=lambda c:T,attest=Mock(side_effect=AssertionError('unexpected attest'))),
                     'stage_oidc_client':SimpleNamespace(fetch_health=lambda *a:{**B,**PF},github_id_token=lambda:'fixture'),
                     'staging_deploy_request':SimpleNamespace(fetch=Mock(),request_commit=lambda f:C),
-                    'feature_gate_policy':SimpleNamespace(paths=lambda t:[root/'plan.json',root/'plan.sig'],required=lambda *a:True,signed=signed,ORIGINAL_PIN='fixture',target_identity=lambda t:I),
-                    'feature_qa_contract':SimpleNamespace(decode=lambda r:{'schema':'judun.feature-qa-plan.v1','identity':I})
+                    'feature_gate_policy':SimpleNamespace(paths=lambda t:[root/'plan.json',root/'plan.sig'],
+                        required=lambda *a:True,verify_plan=verify_plan,ORIGINAL_PIN='fixture',
+                        FUNCTIONAL_POLICY='functional_core_with_signed_routes')
                 }
                 old=os.getcwd()
                 try:
@@ -268,10 +269,42 @@ class CheckOnlyHoldTests(unittest.TestCase):
                     with patch.dict(sys.modules,mods),patch.dict(os.environ,{'RUNNER_TEMP':tmp}),patch.object(w,'read_terminal_hold',return_value=code) as hold,contextlib.redirect_stdout(out):
                         w.main(C,check_only=not resume,resume=resume)
                     self.assertEqual(out.getvalue().strip(),'QA_WAIT_PREFLIGHT_PASS_NOT_RELEASE_APPROVAL '+expected)
+                    verify_plan.assert_called_with(T, raw, b'fixture', b'fixture', pin='fixture')
                     hold.assert_called_once_with(C,T,plan_sha,{**B,**PF},list_refs=w.git_hold_refs,fetch=mods['staging_deploy_request'].fetch)
                     self.assertFalse((root/'judun-staging-qa-ready.json').exists())
                     mods['staging_request_readback'].attest.assert_not_called()
                 finally:os.chdir(old)
+
+
+class SharedPlanContractTests(unittest.TestCase):
+    def test_invalid_plan_rejected_before_any_live_read_or_approval(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'plan.json').write_bytes(b'{}')
+            (root/'plan.sig').write_bytes(b'fixture')
+            (root/'keys').mkdir()
+            (root/'keys/release_signing_public.pem').write_bytes(b'fixture')
+            read=Mock(side_effect=AssertionError('live read before plan verification'))
+            policy=SimpleNamespace(paths=lambda target:[root/'plan.json',root/'plan.sig'],
+                required=lambda *a:True,verify_plan=Mock(side_effect=ValueError('MANDATORY_ALL_CHECKS_REQUIRED')),
+                ORIGINAL_PIN='fixture',FUNCTIONAL_POLICY='functional_core_with_signed_routes')
+            mods={'staging_request_readback':SimpleNamespace(signed_target=lambda c:T),
+                  'stage_oidc_client':SimpleNamespace(fetch_health=read,github_id_token=read),
+                  'staging_deploy_request':SimpleNamespace(fetch=read,request_commit=read),
+                  'feature_gate_policy':policy}
+            old=os.getcwd()
+            try:
+                os.chdir(root)
+                with patch.dict(sys.modules,mods), patch.dict(os.environ,{'RUNNER_TEMP':tmp}):
+                    with self.assertRaisesRegex(ValueError,'MANDATORY_ALL_CHECKS_REQUIRED'):
+                        w.main(C,resume=True)
+                read.assert_not_called()
+                policy.verify_plan.assert_called_once_with(T,b'{}',b'fixture',b'fixture',pin='fixture')
+                self.assertFalse((root/'judun-staging-qa-ready.json').exists())
+            finally:
+                os.chdir(old)
 
 
 class FunctionalV2HoldTests(unittest.TestCase):
