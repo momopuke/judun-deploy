@@ -143,6 +143,8 @@ class FailureReportTest(unittest.TestCase):
             ({'README.md': 'new'}, 'push', 'valid', (False, False, False, False)),
             ({'ops/staging-request.json': 'new'}, 'push', 'valid', (False, False, False, True)),
             ({'ops/maintenance-request.json': 'new'}, 'push', 'valid', (False, False, False, True)),
+            ({'ops/staging-request.json': 'new', 'ops/feature-qa-plans/'+'a'*64+'.json':'plan',
+              'ops/feature-qa-plans/'+'a'*64+'.json.sig.b64':'sig'}, 'push', 'valid', (False, False, False, False)),
             ({'ops/maintenance-request.json': 'new', 'README.md': 'new'}, 'push', 'valid', (False, False, False, False)),
             ({'.github/workflows/verify-v1286-live.yml': 'new'}, 'push', 'valid', (False, False, True, False)),
             ({'p3/test_maintenance_commission_verify.py': 'new'}, 'push', 'valid', (False, False, True, False)),
@@ -204,6 +206,12 @@ class FailureReportTest(unittest.TestCase):
                 self.assertEqual(tuple(flags[k] == 'true' for k in
                     ('historical_home_changed', 'historical_cms_changed', 'maintenance_verifier_changed',
                      'pointer_only_push')), expected)
+                stage_only = (kind == 'push' and baseline == 'valid' and
+                              (set(changes) == {'ops/staging-request.json'} or
+                               set(changes) == {'ops/staging-request.json',
+                                 'ops/feature-qa-plans/'+'a'*64+'.json',
+                                 'ops/feature-qa-plans/'+'a'*64+'.json.sig.b64'}))
+                self.assertEqual(flags['stage_control_only_push'], str(stage_only).lower())
                 if kind == 'push' and baseline == 'valid':
                     self.assertIn('APPROVED_DIFF_FILES ' + str(len(changes)), proc.stdout)
                     self.assertIn('SIGNED_CHANNEL_UNCHANGED ' + str('channel/stable.json' not in changes), proc.stdout)
@@ -340,8 +348,55 @@ class FailureReportTest(unittest.TestCase):
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn('pointer_only_push=false', output.read_text())
+                    self.assertIn('stage_control_only_push=false', output.read_text())
                     self.assertIn('SIGNED_CHANNEL_UNCHANGED True', result.stdout)
                     self.assertIn('APPROVED_DIFF_FILES ' + str(len(changes)), result.stdout)
+
+    def test_control_only_merge_reuses_static_tests_without_skipping_live_checks(self):
+        workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
+        block = workflow.split('  classify-push:', 1)[1].split('  verify:', 1)[0]
+        script = textwrap.dedent(block.split("          python3 - <<'PY'\n", 1)[1].split('          PY', 1)[0])
+        plan = 'ops/feature-qa-plans/'+'a'*64+'.json'
+        stage = {'ops/staging-request.json':'new', plan:'p', plan+'.sig.b64':'s'}
+        formal = {'channel/stable.json':'new','channel/stable.json.sig.b64':'s',
+                  'releases/v1.2.205-fixture.cms.b64':'cms'}
+        for changes, expected, merge in (
+            (stage, True, True), (formal, True, True),
+            ({'ops/staging-request.json':'new'}, True, True),
+            ({**stage, 'p3/live_smoke.py':'changed'}, False, True),
+            ({**formal, 'README.md':'mixed'}, False, True),
+            ({'ops/staging-request.json':'new', plan:'p'}, False, True),
+            (stage, False, False), (formal, False, False),
+        ):
+            with self.subTest(changes=changes, merge=merge), tempfile.TemporaryDirectory() as directory:
+                root=Path(directory)
+                repo=root/'repo'; repo.mkdir()
+                def git(*args):
+                    return subprocess.check_output(['git','-C',str(repo),*args],
+                        stderr=subprocess.PIPE,text=True,timeout=10).strip()
+                git('init','-q','-b','main')
+                git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid')
+                (repo/'README.md').write_text('base')
+                git('add','.');git('commit','-qm','base')
+                before=git('rev-parse','HEAD')
+                if merge:
+                    git('checkout','-qb','candidate')
+                for name, value in changes.items():
+                    f=repo/name;f.parent.mkdir(parents=True,exist_ok=True);f.write_text(value)
+                git('add','.');git('commit','-qm','control')
+                if merge:
+                    git('checkout','main');git('merge','--no-ff','-m','merge','candidate')
+                head=git('rev-parse','HEAD')
+                out=root/'output'
+                env=dict(os.environ,EVENT_KIND='push',BEFORE_SHA=before,HEAD_SHA=head,GITHUB_OUTPUT=str(out))
+                result=subprocess.run(['python3','-c',script],cwd=repo,env=env,capture_output=True,text=True,timeout=10)
+                self.assertEqual(result.returncode,0,result.stderr)
+                flags=dict(line.split('=') for line in out.read_text().splitlines())
+                self.assertEqual(flags['control_only'],str(expected).lower())
+        self.assertEqual(workflow.count("if: needs.classify-push.outputs.control_only != 'true'"),2)
+        self.assertIn("python3 .github/scripts/verify_release.py live --full-smoke",workflow)
+        self.assertIn("if: needs.classify-push.outputs.signed_release_changed == 'true'",workflow)
+        self.assertIn("run: sleep 65",workflow)
 
     def test_release_scope_from_one_real_git_diff(self):
         workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()

@@ -36,6 +36,7 @@ jobs:
     timeout-minutes: 3
     outputs:
       full_smoke: ${{ steps.scope.outputs.full_smoke }}
+      control_only: ${{ steps.scope.outputs.control_only }}
       signed_release_changed: ${{ steps.scope.outputs.signed_release_changed }}
       staging_request_changed: ${{ steps.scope.outputs.staging_request_changed }}
       maintenance_only: ${{ steps.scope.outputs.maintenance_only }}
@@ -54,6 +55,7 @@ jobs:
           python3 - <<'PY'
           import os, re, subprocess, json
           from pathlib import Path
+          control_only = False
           full_smoke = False
           staging_changed = False
           maintenance_only = False
@@ -85,6 +87,24 @@ jobs:
                   maintenance_only = not changed and paths == {b'ops/maintenance-request.json'}
                   staging_changed = b'ops/staging-request.json' in paths
                   full_smoke = bool(paths & {b'p3/live_smoke.py', b'p3/test_report_navigation_live.cjs'})
+                  # Reuse offline checks only for an exact ordinary protected
+                  # main merge with no executable changes. Unknown or mixed
+                  # events keep all regressions. The real gate/host/QA reads
+                  # below never depend on this optimization.
+                  parents = subprocess.check_output(
+                      ['git', 'show', '-s', '--format=%P', head], text=True, timeout=10).split()
+                  if os.environ['EVENT_KIND'] == 'push' and len(parents) == 2 and parents[0] == before:
+                      plans = {p for p in paths if re.fullmatch(
+                          rb'ops/feature-qa-plans/[a-f0-9]{64}\.json(?:\.sig\.b64)?', p)}
+                      plan_json = {p for p in plans if p.endswith(b'.json')}
+                      atomic_stage = (len(plan_json) == 1 and
+                                      plans == plan_json | {p+b'.sig.b64' for p in plan_json} and
+                                      paths == plans | {b'ops/staging-request.json'})
+                      cms = {p for p in paths if re.fullmatch(
+                          rb'releases/v[0-9]+\.[0-9]+\.[0-9]+-[a-z0-9-]+\.cms\.b64', p)}
+                      formal = (len(cms) == 1 and paths == cms | {
+                          b'channel/stable.json', b'channel/stable.json.sig.b64'})
+                      control_only = paths == {b'ops/staging-request.json'} or atomic_stage or formal
                   # Preserve the original validation of an explicit signed-release readback request.
                   if b'ops/oidc-verify-request.json' in paths:
                       request = json.loads(Path('ops/oidc-verify-request.json').read_bytes())
@@ -98,6 +118,7 @@ jobs:
                           raise SystemExit('OIDC_REQUEST_INVALID_OR_STALE')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
               print('full_smoke=' + str(changed or full_smoke).lower(), file=f)
+              print('control_only=' + str(control_only).lower(), file=f)
               print('signed_release_changed=' + str(changed).lower(), file=f)
               print('staging_request_changed=' + str(staging_changed).lower(), file=f)
               print('maintenance_only=' + str(maintenance_only and not staging_changed).lower(), file=f)
@@ -111,6 +132,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Verify release guard regression cases
+        if: needs.classify-push.outputs.control_only != 'true'
         run: python3 -m unittest discover -s p3 -p 'test_direct_deploy_publish.py'
       - uses: actions/setup-node@v4
         if: needs.classify-push.outputs.full_smoke == 'true'
@@ -193,6 +215,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Fail-closed postrelease and failure-report regression
+        if: needs.classify-push.outputs.control_only != 'true'
         run: |
           python3 -m unittest discover -s p3 -p 'test_release_postcheck.py' -v
           python3 -m unittest discover -s p3 -p 'test_release_failure_report.py' -v
