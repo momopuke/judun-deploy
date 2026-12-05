@@ -94,8 +94,9 @@ class RelayTests(unittest.TestCase):
         self.dispatch.assert_called_once_with(C)
 
     def test_repository_level_list_ignores_relay_and_unrelated_workflow(self):
-        request = Mock(return_value={'total_count': 2, 'workflow_runs': [
+        request = Mock(return_value={'total_count': 3, 'workflow_runs': [
             {'workflow_id': r.WORKFLOW_ID, 'event': 'issue_comment'},
+            {'workflow_id': r.WORKFLOW_ID, 'event': 'workflow_run'},
             {'workflow_id': 1, 'event': 'push'}]})
         self.assertFalse(r.active_original_runs(request))
         self.assertEqual(request.call_count, len(r.ACTIVE_STATES))
@@ -117,3 +118,122 @@ class RelayTests(unittest.TestCase):
                      {'total_count': True, 'workflow_runs': [{}]}):
             with self.subTest(data=data), self.assertRaisesRegex(ValueError, 'QA_RELAY_RUN_'):
                 r.active_original_runs(Mock(return_value=data))
+
+class DeliveryTests(unittest.TestCase):
+    def setUp(self):
+        owner = {'id': r.OWNER_ID, 'login': r.OWNER}
+        repo = {'id': r.REPO_ID, 'full_name': r.REPO, 'owner': owner}
+        self.tree, self.receipt, self.plan = 'b'*64, 'c'*64, 'd'*64
+        self.event = {'action':'completed','repository':repo,'workflow_run':{
+            'id':47518221525,'workflow_id':r.DELIVERY_ID,'name':r.DELIVERY_NAME,
+            'path':'.github/workflows/feature-envelope.yml','event':'push','status':'completed',
+            'conclusion':'success','run_attempt':1,'head_repository':repo,'repository':repo,
+            'actor':owner,'triggering_actor':owner,'head_sha':'e'*40,
+            'head_branch':'judun-feature-qa-evidence/'+self.tree+'-'+self.receipt,
+            'created_at':'2026-12-05T16:59:40Z','updated_at':'2026-12-05T16:59:55Z'}}
+        self.env = {'GITHUB_EVENT_NAME':'workflow_run','GITHUB_REF':'refs/heads/main',
+                    'GITHUB_REPOSITORY':r.REPO,'GITHUB_RUN_ATTEMPT':'1'}
+        self.meta = {'schema':'judun.feature-qa-cms.v1','tree':self.tree,
+            'native_receipt_sha256':'a'*64,'feature_receipt_sha256':self.receipt,
+            'plan_sha256':self.plan,'ciphertext_sha256':'f'*64,'ciphertext_bytes':3878,
+            'recipient_cert_der_sha256':r.RECIPIENT_PIN}
+        import json
+        self.pointer = Mock(return_value={'candidate_commit':C})
+        self.metadata = Mock(side_effect=lambda _: json.dumps(self.meta).encode())
+        self.target = Mock(return_value={'expected_source_tree_sha256':self.tree})
+        self.published = Mock(return_value=False)
+        self.plan_hash = Mock(return_value=self.plan)
+        self.active = Mock(return_value=False)
+        self.evidence = Mock(return_value=False)
+        self.dispatch = Mock()
+        self.t = 0
+    def run_auto(self):
+        return r.auto_relay(self.event,self.env,NOW,pointer=self.pointer,metadata=self.metadata,
+            target=self.target,published=self.published,plan_hash=self.plan_hash,active=self.active,
+            evidence_present=self.evidence,dispatch=self.dispatch,clock=lambda:self.t,
+            sleep=lambda n:setattr(self,'t',self.t+n))
+    def reject(self):
+        with self.assertRaises(ValueError):
+            self.run_auto()
+        self.dispatch.assert_not_called()
+    def test_ready_no_active_dispatch_immediately(self):
+        self.assertEqual(self.run_auto(),'QA_DELIVERY_DISPATCH_ACCEPTED_NOT_QA_APPROVAL')
+        self.dispatch.assert_called_once_with(C)
+        self.assertEqual(self.t,0)
+    def test_race_active_then_expired_recovers(self):
+        self.active.side_effect=[True,False]
+        self.assertEqual(self.run_auto(),'QA_DELIVERY_DISPATCH_ACCEPTED_NOT_QA_APPROVAL')
+        self.dispatch.assert_called_once_with(C)
+        self.assertEqual(self.t,15)
+    def test_race_active_then_evidence_no_duplicate(self):
+        self.active.side_effect=[True,False]
+        self.evidence.return_value=True
+        self.assertEqual(self.run_auto(),'QA_DELIVERY_ORIGINAL_EVIDENCE_PRESENT')
+        self.dispatch.assert_not_called()
+    def test_active_bound(self):
+        self.active.return_value=True
+        self.assertEqual(self.run_auto(),'QA_DELIVERY_ORIGINAL_IN_FLIGHT_HOLD')
+        self.assertEqual(self.t,120)
+        self.dispatch.assert_not_called()
+    def test_already_published_no_dispatch(self):
+        self.published.return_value=True
+        self.assertEqual(self.run_auto(),'QA_DELIVERY_ALREADY_PUBLISHED')
+        self.metadata.assert_not_called()
+        self.dispatch.assert_not_called()
+    def test_other_tree_no_dispatch(self):
+        self.target.return_value={'expected_source_tree_sha256':'f'*64}
+        self.assertEqual(self.run_auto(),'QA_DELIVERY_OTHER_CANDIDATE')
+        self.dispatch.assert_not_called()
+    def test_wrong_plan(self):
+        self.plan_hash.return_value='f'*64
+        self.reject()
+    def test_bad_metadata(self):
+        self.meta['feature_receipt_sha256']='f'*64
+        self.reject()
+    def test_pointer_change(self):
+        self.pointer.side_effect=[{'candidate_commit':C},{'candidate_commit':C},{'candidate_commit':'b'*40}]
+        self.reject()
+    def test_source_wrong_workflow(self):
+        self.event['workflow_run']['workflow_id']=1
+        self.reject()
+    def test_source_wrong_actor(self):
+        self.event['workflow_run']['actor']={'id':1,'login':'other'}
+        self.reject()
+    def test_source_wrong_branch(self):
+        self.event['workflow_run']['head_branch']='main'
+        self.reject()
+    def test_source_failure(self):
+        self.event['workflow_run']['conclusion']='failure'
+        self.reject()
+    def test_source_rerun(self):
+        self.event['workflow_run']['run_attempt']=2
+        self.reject()
+    def test_source_expired(self):
+        self.event['workflow_run']['created_at']='2026-12-05T16:50:00Z'
+        self.event['workflow_run']['updated_at']='2026-12-05T16:54:59Z'
+        self.reject()
+    def test_source_fork(self):
+        self.event['workflow_run']['head_repository']={'id':1}
+        self.reject()
+    def test_source_post_ambiguous_no_retry(self):
+        self.dispatch.side_effect=TimeoutError('POST uncertain')
+        with self.assertRaises(TimeoutError): self.run_auto()
+        self.dispatch.assert_called_once_with(C)
+    def test_existing_evidence_only_original_success(self):
+        row={'name':'judun-staging-qa-ready-'+C+'-2','expired':False,
+            'created_at':'2026-12-05T16:59:50Z','workflow_run':{
+                'id':123,'repository_id':r.REPO_ID,'head_repository_id':r.REPO_ID,
+                'head_branch':'main','head_sha':'a'*40}}
+        full={'id':123,'workflow_id':r.WORKFLOW_ID,'head_sha':'a'*40,
+            'event':'push','run_attempt':2,'head_branch':'main',
+            'updated_at':'2026-12-05T17:00:00Z',
+            'repository':{'id':r.REPO_ID},'head_repository':{'id':r.REPO_ID}}
+        request=Mock(side_effect=[{'total_count':1,'workflow_runs':[full]},
+                                  {'total_count':1,'artifacts':[row]}])
+        self.assertTrue(r.recent_evidence(request,C,NOW-dt.timedelta(seconds=20)))
+        self.assertIn('/artifacts?name=judun-staging-qa-ready-'+C+'-2',request.call_args.args[0])
+        full['workflow_id']=1
+        self.assertFalse(r.recent_evidence(Mock(return_value={'total_count':1,'workflow_runs':[full]}),C,NOW-dt.timedelta(seconds=20)))
+    def test_existing_evidence_truncated_blocks(self):
+        with self.assertRaisesRegex(ValueError,'QA_DELIVERY_RECENT_RUN_LIST'):
+            r.recent_evidence(Mock(return_value={'total_count':101,'workflow_runs':[]}),C,NOW)
