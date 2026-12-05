@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -309,3 +310,40 @@ class StageTransferTests(unittest.TestCase):
         p.write_bytes(b"x"*(sender.CHUNK_BYTES+1))
         with self.assertRaises(ValueError):
             sender.read_chunks(folder,sha)
+
+    def test_fixed_transfer_template_uses_only_protected_source(self):
+        template = Path(__file__).resolve().parent.parent/"ops/stage-chunk-assembly.template.yml"
+        s = template.read_text()
+        self.assertIn("ref: ${{ github.sha }}\n          path: transfer\n          persist-credentials: false",s)
+        self.assertIn("ref: ${{ steps.request.outputs.base }}\n          path: trusted",s)
+        self.assertIn("working-directory: trusted",s)
+        self.assertIn('python3 p3/staging_candidate_push.py ../transfer/stage-transfer/chunks',s)
+        self.assertNotIn('--request',s)
+        self.assertNotIn('id-token:',s)
+        self.assertNotIn('assemble.py',s)
+        self.assertNotIn('v204',s)
+
+    def test_fixed_transfer_template_validates_structured_request_and_current_main(self):
+        template = Path(__file__).resolve().parent.parent/"ops/stage-chunk-assembly.template.yml"
+        script = textwrap.dedent(template.read_text().split("python3 -I -B - <<'PY'\n",1)[1].split("          PY",1)[0])
+        root=Path('transfer/stage-transfer')
+        (root/'chunks').mkdir(parents=True)
+        obj={'base':self.base,'tree':self.tree,'manifest_sha':'c'*64}
+        path=root/'request.json'
+        output=self.root/'outputs'
+        env={'GITHUB_REF':'refs/heads/stage/transfer-'+obj['manifest_sha'],
+             'GITHUB_SHA':'d'*40,'GITHUB_OUTPUT':str(output)}
+        def run(value, remote):
+            path.write_text(value)
+            output.unlink(missing_ok=True)
+            with patch.dict(os.environ,env), patch.object(subprocess,'check_output',
+                  side_effect=[env['GITHUB_SHA']+'\n',remote+'\trefs/heads/main\n']):
+                exec(compile(script,'transfer-request-fixture','exec'),{})
+        run(json.dumps(obj),self.base)
+        self.assertEqual(set(output.read_text().splitlines()),{k+'='+v for k,v in obj.items()})
+        for value,remote in ((json.dumps(obj),'e'*40),(json.dumps({**obj,'extra':'x'}),self.base),
+                             (json.dumps(obj)[:-1]+',"base":"'+self.base+'"}',self.base),
+                             (json.dumps({**obj,'manifest_sha':'f'*64}),self.base)):
+            with self.subTest(value=value,remote=remote), self.assertRaises(ValueError):
+                run(value,remote)
+            self.assertFalse(output.exists())
