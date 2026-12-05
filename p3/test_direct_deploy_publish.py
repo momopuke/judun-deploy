@@ -817,7 +817,7 @@ class SignedChannelPublisherTests(TestCase):
                 return pr()
             self.fail(path)
         def pr():
-            return {"number":42,"state":"closed" if closed else "open","head":{"sha":"e"*40","ref":branch,"repo":{"full_name":pub.REPO}},"base":{"ref":"main","sha":"a"*40}}
+            return {"number":42,"state":"closed" if closed else "open","head":{"sha":"e"*40,"ref":branch,"repo":{"full_name":pub.REPO}},"base":{"ref":"main","sha":"a"*40}}
         with mock.patch.object(pub,"github",side_effect=api), mock.patch.object(pub,"verify_selected_review_candidate") as verify:
             first=pub.register_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40)
             second=pub.register_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40)
