@@ -143,3 +143,95 @@ class StageTransferTests(unittest.TestCase):
         self.write_package()
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             self.prepare()
+
+    def submit_fixture(self, registered):
+        if not registered:
+            sender.git("rm", "-r", "ops/feature-qa-plans")
+            sender.git("commit", "-qm", "No registered plan")
+            self.base = sender.git("rev-parse", "HEAD").decode().strip()
+            sender.git("push", "-q", self.remote, "main")
+        self.files.update(self.plan)
+        self.write_package()
+        tree, branch, plans = sender.prepare(self.package, self.base, self.tree, include_plan=True)
+        candidate = sender.publish(self.base, tree, branch, self.remote)
+        return candidate, plans
+
+    def test_one_request_reuses_candidate_and_pr(self):
+        for registered in (True,):
+            candidate, plans = self.submit_fixture(registered)
+            branch = "refs/heads/stage/request-"+candidate
+            created = []
+            def api(method, path, token, body=None):
+                if method == "GET":
+                    return created[:]
+                self.assertEqual(method, "POST")
+                self.assertEqual(path, "/pulls")
+                self.assertEqual(body["base"], "main")
+                oid = sender.git("--git-dir", self.remote, "rev-parse", branch).decode().strip()
+                pr = {"number":1,"state":"open","head":{"sha":oid,"ref":branch.removeprefix("refs/heads/"),
+                      "repo":{"full_name":sender.REPO}},"base":{"ref":"main","sha":self.base}}
+                created.append(pr)
+                return pr
+            with patch.object(sender,"github",side_effect=api):
+                first = sender.request_stage(self.base,candidate,plans,"fixture",self.remote)
+                second = sender.request_stage(self.base,candidate,plans,"fixture",self.remote)
+            self.assertEqual(first,second)
+            self.assertEqual(len(created),1)
+            self.assertEqual(sender.git("--git-dir",self.remote,"rev-parse","main").decode().strip(),self.base)
+            oid = created[0]["head"]["sha"]
+            self.assertEqual(sender.git("diff-tree","-r","--no-commit-id","--name-only",self.base,oid).decode().splitlines(),
+                             ["ops/staging-request.json"])
+
+    def test_atomic_request_and_already_selected_resume(self):
+        candidate,plans = self.submit_fixture(False)
+        branch = "refs/heads/stage/request-"+candidate
+        def api(method,path,token,body=None):
+            if method=="GET":
+                return []
+            oid=sender.git("--git-dir",self.remote,"rev-parse",branch).decode().strip()
+            return {"number":2,"state":"open","head":{"sha":oid,"ref":branch.removeprefix("refs/heads/"),
+                    "repo":{"full_name":sender.REPO}},"base":{"ref":"main","sha":self.base}}
+        with patch.object(sender,"github",side_effect=api):
+            result=sender.request_stage(self.base,candidate,plans,"fixture",self.remote)
+        self.assertEqual(result["state"],"PR_OPEN_NOT_QA_APPROVAL")
+        oid=sender.git("--git-dir",self.remote,"rev-parse",branch).decode().strip()
+        self.assertEqual(sender.git("diff-tree","-r","--no-commit-id","--name-only",self.base,oid).decode().splitlines(),
+                         sorted([*plans,"ops/staging-request.json"]))
+        # Simulate the independently authorized merge in a disposable local repo.
+        sender.git("fetch",self.remote,branch)
+        sender.git("merge","--no-ff","-m","fixture approval",oid)
+        sender.git("push","-q",self.remote,"main")
+        with patch.object(sender,"github",side_effect=AssertionError("No duplicate PR")):
+            resumed=sender.request_stage(self.base,candidate,plans,"fixture",self.remote)
+        self.assertEqual(resumed["state"],"ALREADY_SELECTED_NOT_QA_APPROVAL")
+
+    def test_changed_main_does_not_supersede_other_candidate(self):
+        candidate,plans=self.submit_fixture(True)
+        pointer=Path("ops/staging-request.json")
+        pointer.write_text(json.dumps({"candidate_commit":"f"*40}))
+        sender.git("add",str(pointer))
+        sender.git("commit","-qm","other request")
+        sender.git("push","-q",self.remote,"main")
+        with patch.object(sender,"github",side_effect=AssertionError("No PR after main change")):
+            with self.assertRaisesRegex(ValueError,"Main changed"):
+                sender.request_stage(self.base,candidate,plans,"fixture",self.remote)
+        self.assertEqual(sender.git("ls-remote","--refs",self.remote,"refs/heads/stage/request-"+candidate),b"")
+
+    def test_wrong_open_pr_rejected(self):
+        candidate,plans=self.submit_fixture(True)
+        with patch.object(sender,"github",return_value=[{"number":1,"state":"open","head":{"sha":"f"*40}}]):
+            with self.assertRaisesRegex(ValueError,"identity mismatch"):
+                sender.request_stage(self.base,candidate,plans,"fixture",self.remote)
+
+    def test_pr_returning_different_base_is_not_accepted(self):
+        candidate,plans=self.submit_fixture(True)
+        branch="refs/heads/stage/request-"+candidate
+        def api(method,path,token,body=None):
+            if method=="GET":
+                return []
+            oid=sender.git("--git-dir",self.remote,"rev-parse",branch).decode().strip()
+            return {"number":3,"state":"open","head":{"sha":oid,"ref":branch.removeprefix("refs/heads/"),
+                    "repo":{"full_name":sender.REPO}},"base":{"ref":"main","sha":"f"*40}}
+        with patch.object(sender,"github",side_effect=api):
+            with self.assertRaisesRegex(ValueError,"identity mismatch"):
+                sender.request_stage(self.base,candidate,plans,"fixture",self.remote)
