@@ -290,6 +290,16 @@ class FunctionalV2HoldTests(unittest.TestCase):
         self.assertEqual(w.terminal_hold(raw,ref,C,T['expected_source_tree_sha256'],P,N['native_qa_receipt_sha256'],functional=True),'CORE_MODEL_NOT_ALLOWED')
         self.assertIsNone(self.check(raw,ref))
         self.assertIsNone(w.terminal_hold(*self.fixture(),C,T['expected_source_tree_sha256'],P,N['native_qa_receipt_sha256'],functional=True))
+    def test_expired_preview_codes_are_negative_only(self):
+        for kind in ('COMPLETE', 'PARTIAL', 'FAILED'):
+            code = 'PREVIEW_' + kind + '_WITHOUT_TIMELY_RECEIPT'
+            raw, ref = self.v2(code=code)
+            self.assertEqual(w.terminal_hold(raw, ref, C, T['expected_source_tree_sha256'], P,
+                                             N['native_qa_receipt_sha256'], functional=True), code)
+            self.assertIsNone(self.check(raw, ref))
+            self.assertIsNone(w.terminal_hold(raw, ref, C, T['expected_source_tree_sha256'], '0'*64,
+                                              N['native_qa_receipt_sha256'], functional=True))
+
     def test_functional_diagnostic_rejects_stale_or_approval(self):
         for changes in ({'status':'PASS'},{'release_approval':True},{'code':'PAID_THEME_TARGET_NOT_PROVEN'},{'plan_sha256':'0'*64},{'candidate_commit':'0'*40}):
             raw,ref=self.v2(**changes)
