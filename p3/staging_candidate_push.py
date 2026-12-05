@@ -17,6 +17,43 @@ from direct_deploy_publish import github, REPO
 REMOTE = "https://github.com/momopuke/judun-deploy.git"
 MAIN = "refs/heads/main"
 SIZES = {"candidate.json": 8192, "candidate.json.sig.b64": 1024, "candidate.cms": stage.MAX_CMS}
+CHUNK_BYTES = 768000  # Existing connector fallback; 1,024,000 base64 bytes per chunk.
+PLAN_SIZES = {"feature-plan.json": 8192, "feature-plan.json.sig.b64": 1024}
+
+
+def read_chunks(source, expected_manifest_sha):
+    """Assemble the original ciphertext only, without version-specific templates.
+
+    This is not an approval or an installer. prepare() still verifies the
+    original Ed25519 signature, signed target, CMS digest and signed plan.
+    """
+    if not isinstance(expected_manifest_sha, str) or not stage.HEX.fullmatch(expected_manifest_sha):
+        raise ValueError("Exact original manifest SHA required for chunk transfer")
+    if source.is_symlink() or not source.is_dir():
+        raise ValueError("Invalid chunk source directory")
+    entries = {p.name for p in source.iterdir()}
+    control = {"candidate.json", "candidate.json.sig.b64"}
+    plans = entries & PLAN_SIZES.keys()
+    if len(plans) not in (0, 2):
+        raise ValueError("Incomplete signed plan package")
+    names = sorted(entries - control - plans)
+    if not (0 < len(names) <= (stage.MAX_CMS + CHUNK_BYTES - 1) // CHUNK_BYTES and
+            names == [f"chunk-{i:02d}" for i in range(len(names))] and control <= entries):
+        raise ValueError("Invalid or incomplete chunk set")
+    files = {name: stage.read_regular(source / name, SIZES[name]) for name in control}
+    if hashlib.sha256(files["candidate.json"]).hexdigest() != expected_manifest_sha:
+        raise ValueError("Chunk manifest differs from original")
+    packaged_plan = {name: stage.read_regular(source / name, PLAN_SIZES[name]) for name in plans}
+    payload = bytearray()
+    for i, name in enumerate(names):
+        data = stage.read_regular(source / name, CHUNK_BYTES)
+        if not (0 < len(data) <= CHUNK_BYTES and
+                (i == len(names)-1 or len(data) == CHUNK_BYTES) and
+                len(payload)+len(data) <= stage.MAX_CMS):
+            raise ValueError("Invalid chunk length")
+        payload.extend(data)
+    files["candidate.cms"] = bytes(payload)
+    return files, packaged_plan
 
 
 def git(*args, data=None, env=None):
@@ -24,27 +61,32 @@ def git(*args, data=None, env=None):
                           stdout=subprocess.PIPE, check=True, timeout=180, env=env).stdout
 
 
-def prepare(package, base, expected_tree, *, include_plan=False):
+def prepare(package, base, expected_tree, *, include_plan=False, chunks=False, expected_manifest_sha=None):
     if not re.fullmatch(r"[0-9a-f]{40}", base) or not stage.HEX.fullmatch(expected_tree):
         raise ValueError("Expected full base commit and source tree")
     if git("cat-file", "-t", base).strip() != b"commit":
         raise ValueError("Base is not a commit")
-    with ZipFile(package) as archive:
-        files = {}
-        packaged_plan = {}
-        for name, limit in {"feature-plan.json": 8192, "feature-plan.json.sig.b64": 1024}.items():
-            matches = [f for f in archive.infolist() if f.filename == name]
-            if matches:
+    if chunks:
+        files, packaged_plan = read_chunks(package, expected_manifest_sha)
+    else:
+        if expected_manifest_sha is not None:
+            raise ValueError("Manifest SHA option is only for chunk transfer")
+        with ZipFile(package) as archive:
+            files = {}
+            packaged_plan = {}
+            for name, limit in PLAN_SIZES.items():
+                matches = [f for f in archive.infolist() if f.filename == name]
+                if matches:
+                    if len(matches) != 1 or not 0 < matches[0].file_size <= limit:
+                        raise ValueError("Ambiguous or oversized signed plan")
+                    packaged_plan[name] = archive.read(matches[0])
+            if len(packaged_plan) not in (0, 2):
+                raise ValueError("Incomplete signed plan package")
+            for name, limit in SIZES.items():
+                matches = [f for f in archive.infolist() if f.filename in (name, "staging/" + name)]
                 if len(matches) != 1 or not 0 < matches[0].file_size <= limit:
-                    raise ValueError("Ambiguous or oversized signed plan")
-                packaged_plan[name] = archive.read(matches[0])
-        if len(packaged_plan) not in (0, 2):
-            raise ValueError("Incomplete signed plan package")
-        for name, limit in SIZES.items():
-            matches = [f for f in archive.infolist() if f.filename in (name, "staging/" + name)]
-            if len(matches) != 1 or not 0 < matches[0].file_size <= limit:
-                raise ValueError("Missing, ambiguous or oversized " + name)
-            files[name] = archive.read(matches[0])
+                    raise ValueError("Missing, ambiguous or oversized " + name)
+                files[name] = archive.read(matches[0])
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         key = root / "pub.pem"
@@ -210,7 +252,9 @@ def request_stage(base, candidate, plan_files, token, remote=REMOTE):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("package", type=Path)
+    parser.add_argument("package", type=Path, help="Original signed ZIP or --chunks directory")
+    parser.add_argument("--chunks", action="store_true", help="Use the existing bounded ciphertext chunk fallback")
+    parser.add_argument("--expected-manifest-sha", help="Original signed manifest SHA-256, mandatory with --chunks")
     parser.add_argument("--base", required=True, help="Current protected main commit; signed plan in ZIP or already registered")
     parser.add_argument("--expected-tree", required=True, help="Independently reviewed source tree SHA-256")
     parser.add_argument("--push", action="store_true", help="Publish only the immutable candidate branch")
@@ -218,15 +262,18 @@ def main():
                         help="Also open/reuse the original protected staging request PR (never merge)")
     args = parser.parse_args()
     token = os.environ.get("GITHUB_TOKEN", "")
+    if args.chunks != bool(args.expected_manifest_sha):
+        parser.error("--chunks and --expected-manifest-sha must be supplied together")
+    transfer = dict(chunks=args.chunks, expected_manifest_sha=args.expected_manifest_sha)
     if args.request and (not args.push or not token):
         parser.error("--request requires --push and existing GITHUB_TOKEN")
     if args.request:
-        tree, branch, plans = prepare(args.package, args.base, args.expected_tree, include_plan=True)
+        tree, branch, plans = prepare(args.package, args.base, args.expected_tree, include_plan=True, **transfer)
         candidate = publish(args.base, tree, branch)
         print("STAGING_CANDIDATE_COMMIT", candidate, flush=True)
         print("STAGING_REQUEST", json.dumps(request_stage(args.base, candidate, plans, token), sort_keys=True))
     else:
-        tree, branch = prepare(args.package, args.base, args.expected_tree)
+        tree, branch = prepare(args.package, args.base, args.expected_tree, **transfer)
         if args.push:
             print("STAGING_CANDIDATE_COMMIT", publish(args.base, tree, branch))
         else:

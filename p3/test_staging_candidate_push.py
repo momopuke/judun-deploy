@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
@@ -235,3 +236,114 @@ class StageTransferTests(unittest.TestCase):
         with patch.object(sender,"github",side_effect=api):
             with self.assertRaisesRegex(ValueError,"identity mismatch"):
                 sender.request_stage(self.base,candidate,plans,"fixture",self.remote)
+
+    def chunk_fixture(self):
+        folder = self.root / "ciphertext"
+        folder.mkdir()
+        for name in ("candidate.json", "candidate.json.sig.b64"):
+            (folder / name).write_bytes(self.files[name])
+        for name, value in self.plan.items():
+            (folder / name).write_bytes(value)
+        cms = self.files["candidate.cms"]
+        for i, offset in enumerate(range(0, len(cms), sender.CHUNK_BYTES)):
+            (folder / f"chunk-{i:02d}").write_bytes(cms[offset:offset+sender.CHUNK_BYTES])
+        return folder, hashlib.sha256(self.files["candidate.json"]).hexdigest()
+
+    def test_chunk_fallback_same_git_tree_and_branch_as_signed_zip(self):
+        with patch.object(sender, "CHUNK_BYTES", 8):
+            folder, manifest_sha = self.chunk_fixture()
+            regular = self.prepare()
+            assembled = sender.prepare(folder,self.base,self.tree,chunks=True,
+                                       expected_manifest_sha=manifest_sha)
+            self.assertEqual(assembled,regular)
+            commit = sender.publish(self.base,*assembled,self.remote)
+            self.assertEqual(sender.publish(self.base,*assembled,self.remote),commit)
+            self.assertEqual(sender.git("show",commit+":staging/candidate.cms"),self.files["candidate.cms"])
+            self.assertEqual(sender.git("diff-tree","-r","--no-commit-id","--name-only",
+                                        self.base,commit).decode().splitlines(),
+                             sorted("staging/"+name for name in sender.SIZES))
+
+    def test_chunk_fallback_rejects_wrong_manifest_and_wrong_target(self):
+        folder, sha = self.chunk_fixture()
+        for pin, tree in ((None,self.tree),("b"*64,self.tree),(sha,"b"*64)):
+            with self.subTest(pin=pin,tree=tree), self.assertRaises(ValueError):
+                sender.prepare(folder,self.base,tree,chunks=True,expected_manifest_sha=pin)
+
+    def test_chunk_fallback_rejects_gap_extra_and_short_interior(self):
+        with patch.object(sender,"CHUNK_BYTES",8):
+            folder, sha = self.chunk_fixture()
+            p = folder/"chunk-01"
+            data = p.read_bytes()
+            p.unlink()
+            with self.assertRaisesRegex(ValueError,"chunk set"):
+                sender.read_chunks(folder,sha)
+            p.write_bytes(data[:-1])
+            with self.assertRaisesRegex(ValueError,"chunk length"):
+                sender.read_chunks(folder,sha)
+            p.write_bytes(data)
+            (folder/"unexpected").write_bytes(b"not allowed")
+            with self.assertRaisesRegex(ValueError,"chunk set"):
+                sender.read_chunks(folder,sha)
+
+    def test_chunk_fallback_rejects_tampered_ciphertext_signature_and_plan(self):
+        folder, sha = self.chunk_fixture()
+        for name, bad in (("chunk-00",b"x"*len(self.files["candidate.cms"])),
+                          ("candidate.json.sig.b64",b"bad"),
+                          ("feature-plan.json",self.plan["feature-plan.json"]+b" ")):
+            p=folder/name
+            old=p.read_bytes()
+            p.write_bytes(bad)
+            try:
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    sender.prepare(folder,self.base,self.tree,chunks=True,expected_manifest_sha=sha)
+            finally:
+                p.write_bytes(old)
+
+    def test_chunk_fallback_rejects_symlink_and_oversize(self):
+        folder, sha = self.chunk_fixture()
+        p=folder/"chunk-00"
+        p.unlink()
+        p.symlink_to(self.package)
+        with self.assertRaises(ValueError):
+            sender.read_chunks(folder,sha)
+        p.unlink()
+        p.write_bytes(b"x"*(sender.CHUNK_BYTES+1))
+        with self.assertRaises(ValueError):
+            sender.read_chunks(folder,sha)
+
+    def test_fixed_transfer_template_uses_only_protected_source(self):
+        template = Path(__file__).resolve().parent/"stage-chunk-assembly.template.yml"
+        s = template.read_text()
+        self.assertIn("ref: ${{ github.sha }}\n          path: transfer\n          persist-credentials: false",s)
+        self.assertIn("ref: ${{ steps.request.outputs.base }}\n          path: trusted",s)
+        self.assertIn("working-directory: trusted",s)
+        self.assertIn('python3 p3/staging_candidate_push.py ../transfer/stage-transfer/chunks',s)
+        self.assertNotIn('--request',s)
+        self.assertNotIn('id-token:',s)
+        self.assertNotIn('assemble.py',s)
+        self.assertNotIn('v204',s)
+
+    def test_fixed_transfer_template_validates_structured_request_and_current_main(self):
+        template = Path(__file__).resolve().parent/"stage-chunk-assembly.template.yml"
+        script = textwrap.dedent(template.read_text().split("python3 -I -B - <<'PY'\n",1)[1].split("          PY",1)[0])
+        root=Path('transfer/stage-transfer')
+        (root/'chunks').mkdir(parents=True)
+        obj={'base':self.base,'tree':self.tree,'manifest_sha':'c'*64}
+        path=root/'request.json'
+        output=self.root/'outputs'
+        env={'GITHUB_REF':'refs/heads/stage/transfer-'+obj['manifest_sha'],
+             'GITHUB_SHA':'d'*40,'GITHUB_OUTPUT':str(output)}
+        def run(value, remote):
+            path.write_text(value)
+            output.unlink(missing_ok=True)
+            with patch.dict(os.environ,env), patch.object(subprocess,'check_output',
+                  side_effect=[env['GITHUB_SHA']+'\n',remote+'\trefs/heads/main\n']):
+                exec(compile(script,'transfer-request-fixture','exec'),{})
+        run(json.dumps(obj),self.base)
+        self.assertEqual(set(output.read_text().splitlines()),{k+'='+v for k,v in obj.items()})
+        for value,remote in ((json.dumps(obj),'e'*40),(json.dumps({**obj,'extra':'x'}),self.base),
+                             (json.dumps(obj)[:-1]+',"base":"'+self.base+'"}',self.base),
+                             (json.dumps({**obj,'manifest_sha':'f'*64}),self.base)):
+            with self.subTest(value=value,remote=remote), self.assertRaises(ValueError):
+                run(value,remote)
+            self.assertFalse(output.exists())
