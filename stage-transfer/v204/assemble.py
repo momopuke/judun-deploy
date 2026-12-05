@@ -17,7 +17,7 @@ require(len(sig) == 64, "SIG_SIZE")
 subprocess.run(["openssl","pkeyutl","-verify","-pubin","-inkey",str(pub),"-rawin","-in",str(dst / "candidate.json"),"-sigfile",str(dst / "signature.bin")],check=True,timeout=20)
 m = json.loads(manifest)
 require(m["schema"] == "judun.staging-deploy.v1" and m["base_snapshot"] == "JUDUN-1.2.204-SCORE-NOTICE-R1-20261205-a26206cfe529fc73a133db972a409efd236d3bc8d3165a94005c1033d0959529", "BASE")
-require(m["target"] == {"version":"1.2.204","artifact_id":"JUDUN-1.2.204-PREVIEW-PERFORMANCE-R3-20261205","build_instance_id":"1.2.204-SCORE-NOTICE-R1-20261205","source_tree_sha256":"34962f3fdf40cdfca8379e2f34ac6e7f2dc0dfe4d94393c4d42961bfaf981625","file_count":98}, "TARGET")
+require(m["target"] == {"version":"1.2.204","artifact_id":"JUDUN-1.2.204-PREVIEW-PERFORMANCE-R3-20261205","build_instance_id":"1.2.204-PREVIEW-PERFORMANCE-R3-20261205","source_tree_sha256":"34962f3fdf40cdfca8379e2f34ac6e7f2dc0dfe4d94393c4d42961bfaf981625","file_count":98}, "TARGET")
 require(m["zip_sha256"] == "6e24233008da39d67828fcc6fdd6e0e9a5efdc116d5dcd52fc7df7a7e8b2c90f", "ZIP")
 names = [f"chunk-{i:02d}" for i in range(46)]
 require(sorted(p.name for p in src.glob("chunk-*")) == names, "CHUNK_SET")
