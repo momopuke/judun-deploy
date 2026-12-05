@@ -47,7 +47,10 @@ def verify_package():
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("package", "live", "dual"))
+    parser.add_argument("--full-smoke", action="store_true")
     args = parser.parse_args()
+    if args.full_smoke and args.mode != "live":
+        parser.error("--full-smoke requires live mode")
     try:
         target = verify_package()
         if args.mode == "package":
@@ -62,6 +65,9 @@ def run():
                         ("artifact_id", "build_instance_id", "source_tree_sha256")}
             identity.update(version=verified["version"].removeprefix("v"), manifest_status="ok")
             print("LIVE_SOURCE_IDENTITY", json.dumps(identity, ensure_ascii=False, sort_keys=True), flush=True)
+            if args.full_smoke:
+                from live_smoke import run_full_smoke
+                run_full_smoke(target, verified)
         return 0
     except (ValueError, OSError) as exc:
         message = str(exc)

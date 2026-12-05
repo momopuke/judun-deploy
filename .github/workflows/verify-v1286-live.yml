@@ -7,6 +7,8 @@ on:
     paths:
       - ".github/workflows/verify-v1286-live.yml"
       - ".github/scripts/verify_release.py"
+      - "p3/live_smoke.py"
+      - "p3/test_report_navigation_live.cjs"
       - "p3/direct_deploy_publish.py"
       - "p3/release_postcheck.py"
       - "p3/stage_oidc_client.py"
@@ -33,6 +35,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
+      full_smoke: ${{ steps.scope.outputs.full_smoke }}
       signed_release_changed: ${{ steps.scope.outputs.signed_release_changed }}
       staging_request_changed: ${{ steps.scope.outputs.staging_request_changed }}
       maintenance_only: ${{ steps.scope.outputs.maintenance_only }}
@@ -51,6 +54,7 @@ jobs:
           python3 - <<'PY'
           import os, re, subprocess, json
           from pathlib import Path
+          full_smoke = False
           staging_changed = False
           maintenance_only = False
           if os.environ['EVENT_KIND'] == 'workflow_dispatch':
@@ -80,6 +84,7 @@ jobs:
                   changed = bool(paths & release_paths or any(p.startswith(b'releases/') for p in paths))
                   maintenance_only = not changed and paths == {b'ops/maintenance-request.json'}
                   staging_changed = b'ops/staging-request.json' in paths
+                  full_smoke = bool(paths & {b'p3/live_smoke.py', b'p3/test_report_navigation_live.cjs'})
                   # Preserve the original validation of an explicit signed-release readback request.
                   if b'ops/oidc-verify-request.json' in paths:
                       request = json.loads(Path('ops/oidc-verify-request.json').read_bytes())
@@ -92,6 +97,7 @@ jobs:
                               or re.fullmatch(r'[0-9a-f]{16,64}', request['nonce']) is None):
                           raise SystemExit('OIDC_REQUEST_INVALID_OR_STALE')
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+              print('full_smoke=' + str(changed or full_smoke).lower(), file=f)
               print('signed_release_changed=' + str(changed).lower(), file=f)
               print('staging_request_changed=' + str(staging_changed).lower(), file=f)
               print('maintenance_only=' + str(maintenance_only and not staging_changed).lower(), file=f)
@@ -106,8 +112,19 @@ jobs:
       - uses: actions/checkout@v5
       - name: Verify release guard regression cases
         run: python3 -m unittest discover -s p3 -p 'test_direct_deploy_publish.py'
-      - name: Verify signed release and production identity and all managed files
-        run: python3 .github/scripts/verify_release.py live
+      - uses: actions/setup-node@v4
+        if: needs.classify-push.outputs.full_smoke == 'true'
+        with:
+          node-version: "24"
+      - name: Verify signed release once and reuse identity for full smoke
+        env:
+          FULL_SMOKE: ${{ needs.classify-push.outputs.full_smoke }}
+        run: |
+          case "$FULL_SMOKE" in
+            true) python3 .github/scripts/verify_release.py live --full-smoke ;;
+            false) python3 .github/scripts/verify_release.py live ;;
+            *) exit 1 ;;
+          esac
       - name: Verify protected evidence, live progress route and mail availability
         run: |
           python3 - <<'PY'
