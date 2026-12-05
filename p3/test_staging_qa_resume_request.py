@@ -92,3 +92,28 @@ class RelayTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.run_relay()
         self.dispatch.assert_called_once_with(C)
+
+    def test_repository_level_list_ignores_relay_and_unrelated_workflow(self):
+        request = Mock(return_value={'total_count': 2, 'workflow_runs': [
+            {'workflow_id': r.WORKFLOW_ID, 'event': 'issue_comment'},
+            {'workflow_id': 1, 'event': 'push'}]})
+        self.assertFalse(r.active_original_runs(request))
+        self.assertEqual(request.call_count, len(r.ACTIVE_STATES))
+        self.assertEqual([c.args[0] for c in request.call_args_list], [
+            '/actions/runs?branch=main&status='+x+'&per_page=100' for x in r.ACTIVE_STATES])
+
+    def test_repository_level_list_detects_original_push_and_dispatch(self):
+        for event in ('push', 'workflow_dispatch'):
+            with self.subTest(event=event):
+                request = Mock(return_value={'total_count': 1, 'workflow_runs': [
+                    {'workflow_id': r.WORKFLOW_ID, 'event': event}]})
+                self.assertTrue(r.active_original_runs(request))
+                request.assert_called_once()
+
+    def test_repository_level_list_fails_closed_on_truncation_or_bad_rows(self):
+        for data in ({'total_count': 101, 'workflow_runs': []},
+                     {'total_count': 1, 'workflow_runs': []},
+                     {'total_count': 1, 'workflow_runs': [{'event': 'push'}]},
+                     {'total_count': True, 'workflow_runs': [{}]}):
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, 'QA_RELAY_RUN_'):
+                r.active_original_runs(Mock(return_value=data))

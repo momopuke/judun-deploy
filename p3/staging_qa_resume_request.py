@@ -13,6 +13,8 @@ OWNER_ID = 126347129
 OWNER = 'momopuke'
 BASE = 'https://api.github.com/repos/' + REPO
 WORKFLOW = '/actions/workflows/verify-v1286-live.yml'
+WORKFLOW_ID = 374792541
+ACTIVE_STATES = ('queued', 'requested', 'waiting', 'pending', 'in_progress')
 COMMAND = re.compile(r'JUDUN_QA_RESUME ([0-9a-f]{40})\Z')
 
 
@@ -65,6 +67,26 @@ def relay(event, env, now, *, pointer, active, dispatch):
     return 'QA_RELAY_DISPATCH_ACCEPTED_NOT_QA_APPROVAL'
 
 
+def active_original_runs(request):
+    # The repository-level list has a verified complete-list response contract.
+    # Pin the original workflow ID rather than infer identity from display names.
+    # Exclude comment-only relay runs, which cannot read the host or deploy.
+    for status in ACTIVE_STATES:
+        obj = request('/actions/runs?branch=main&status=' + status + '&per_page=100')
+        need(type(obj) is dict, 'QA_RELAY_RUN_LIST_' + status)
+        runs, total = obj.get('workflow_runs'), obj.get('total_count')
+        need(type(runs) is list and type(total) is int and 0 <= total <= 100
+             and total == len(runs), 'QA_RELAY_RUN_LIST_' + status)
+        for run in runs:
+            need(type(run) is dict and type(run.get('workflow_id')) is int
+                 and type(run.get('event')) is str and bool(run['event']),
+                 'QA_RELAY_RUN_ROW_' + status)
+        if any(run['workflow_id'] == WORKFLOW_ID and run['event'] != 'issue_comment'
+               for run in runs):
+            return True
+    return False
+
+
 def main():
     env = os.environ
     event = json.loads(Path(env['GITHUB_EVENT_PATH']).read_bytes(), object_pairs_hook=unique)
@@ -103,23 +125,12 @@ def main():
         need(len(raw) == obj['size'], 'QA_RELAY_POINTER_SIZE')
         return json.loads(raw, object_pairs_hook=unique)
 
-    def active():
-        # Fail closed on a truncated list of active original observers.
-        # Exclude this comment event: it has no stage read or OIDC permission.
-        for status in ('queued', 'in_progress', 'requested', 'waiting', 'pending'):
-            obj = request(WORKFLOW + '/runs?branch=main&status=' + status + '&per_page=100')
-            runs = obj['workflow_runs']
-            need(type(runs) is list and type(obj['total_count']) is int and
-                 obj['total_count'] == len(runs), 'QA_RELAY_RUN_LIST')
-            if any(x['event'] != 'issue_comment' for x in runs):
-                return True
-        return False
-
     def dispatch(commit):
         # No retry on ambiguous POST: use the original workflow's run history.
+        need(candidate(event, env, dt.datetime.now(dt.timezone.utc)) == commit, 'QA_RELAY_EXPIRED_BEFORE_DISPATCH')
         request(WORKFLOW + '/dispatches', {'ref': 'main', 'inputs': {'qa_candidate_commit': commit}})
 
-    print(relay(event, env, now, pointer=pointer, active=active, dispatch=dispatch), flush=True)
+    print(relay(event, env, now, pointer=pointer, active=lambda: active_original_runs(request), dispatch=dispatch), flush=True)
 
 
 if __name__ == '__main__':
