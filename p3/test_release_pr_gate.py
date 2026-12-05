@@ -156,14 +156,14 @@ class ReleasePullRequestGateTests(TestCase):
                                          check_live=False, check_stage=True)
 
     def test_transient_oidc_health_retries_only_once_before_real_validation(self):
-        candidate = self.release(191)
+        self.release(191)
         head = self.commit("Candidate")
         url = gate.oidc.GATEWAY + gate.oidc.PREFIX + "/health/build"
         response = {"native_qa": {"native_qa_status": "PASS",
                     "native_qa_receipt_sha256": "a"*64, "native_qa_file_count": 98}}
         with (mock.patch.object(gate.oidc, "verify_candidate", side_effect=[
                 HTTPError(url, 503, "fixture", {}, None), response]) as stage,
-              mock.patch.object(gate.time, "sleep") as sleep, mock.patch("builtins.print") as log):
+              mock.patch.object(gate, "retry_sleep") as sleep, mock.patch("builtins.print") as log):
             self.assertEqual(gate.classify_and_verify(self.base, head, True,
                              check_live=False, check_stage=True), "signed release PR")
             self.assertEqual(stage.call_count, 2)
@@ -184,7 +184,7 @@ class ReleasePullRequestGateTests(TestCase):
             with (self.subTest(code=code, phase=phase),
                 mock.patch.object(gate.oidc, "verify_candidate",
                     side_effect=lambda *a, **kw: (_ for _ in ()).throw(HTTPError(url, code, "fixture", headers, None))) as stage,
-                mock.patch.object(gate.time, "sleep") as sleep, mock.patch("builtins.print") as log
+                mock.patch.object(gate, "retry_sleep") as sleep, mock.patch("builtins.print") as log
             ):
                 with self.assertRaises(HTTPError):
                     gate.verify_stage_with_bounded_retry(candidate)

@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-import time
+from time import sleep as retry_sleep
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
@@ -86,7 +86,7 @@ def verify_stage_with_bounded_retry(candidate, **options):
             if delay is not None and (not re.fullmatch(r"[0-9]", delay) or int(delay) > 3):
                 raise
             error.close()
-            time.sleep(max(2, int(delay or 0)))
+            retry_sleep(max(2, int(delay or 0)))
 
 
 def classify_and_verify(base, head, same_repository, *,
