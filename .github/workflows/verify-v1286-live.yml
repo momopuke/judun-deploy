@@ -246,7 +246,17 @@ jobs:
             false) args+=(--resume) ;;
             *) echo 'QA_REQUEST_SCOPE_INVALID' >&2; exit 1 ;;
           esac
-          python3 -I -B p3/staging_qa_wait.py "${args[@]}"
+          # Bound the entire read-only observer (including preflight and blocked
+          # transport), not the business QA worker. Do not replay on timeout.
+          if timeout --signal=TERM --kill-after=1s 299s python3 -I -B p3/staging_qa_wait.py "${args[@]}"; then
+            :
+          else
+            rc=$?
+            case "$rc" in
+              124|137) echo 'QA_WAIT_RECEIPT_TIMEOUT_HOLD (5-minute hard limit)' >&2 ;;
+            esac
+            exit "$rc"
+          fi
           proof="$RUNNER_TEMP/judun-staging-qa-ready.json"
           if test "$STAGING_REQUEST_CHANGED" = true || test -f "$proof"; then
             test -s "$proof"
