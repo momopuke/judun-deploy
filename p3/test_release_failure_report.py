@@ -436,7 +436,16 @@ class FailureReportTest(unittest.TestCase):
                 self.assertEqual(flags['staging_request_changed'],'false')
                 self.assertEqual(flags['maintenance_only'],'false')
         self.assertIn("'judun-qa-readback' || format('judun-production-verification-{0}'", workflow)
-        self.assertIn("cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || inputs.qa_candidate_commit == '' }}", workflow)
+        self.assertIn("cancel-in-progress: ${{ github.event_name != 'issue_comment' && (github.event_name != 'workflow_dispatch' || inputs.qa_candidate_commit == '') }}", workflow)
+        self.assertIn("'judun-qa-comment-relay' || format('judun-ignored-comment-{0}', github.run_id)", workflow)
+        self.assertIn("if: github.event_name != 'issue_comment'", block)
+        relay=workflow.split('  qa-comment-relay:',1)[1].split('  classify-push:',1)[0]
+        self.assertIn("github.actor_id == '126347129'",relay)
+        self.assertIn("github.event.issue.number == 22",relay)
+        self.assertIn("actions: write",relay)
+        self.assertNotIn("id-token:",relay)
+        self.assertNotIn("contents: write",relay)
+        self.assertIn("persist-credentials: false",relay)
         verify=workflow.split('  verify:',1)[1].split('  postrelease-guard-offline:',1)[0]
         self.assertIn("&& needs.classify-push.outputs.qa_candidate == ''",verify)
         stage=workflow.split('      - name: Read the protected staging request',1)[1].split('      - name: Attest live staging',1)[0]
