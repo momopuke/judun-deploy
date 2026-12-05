@@ -32,6 +32,16 @@ def signed_target(commit):
     }
 
 
+def same_signed_identity(target, published):
+    """Compare only already signature-verified identities, never a version alone."""
+    fields = ("target_artifact_id", "target_build_instance_id",
+              "expected_display_version", "expected_source_tree_sha256",
+              "expected_managed_file_count")
+    return all(k in published and k in target and
+               type(target[k]) is type(published[k]) and target[k] == published[k]
+               for k in fields)
+
+
 def requires_readback(commit, pointer_changed, published):
     """Keep the original two-pass QA observer only for an unpublished candidate.
 
@@ -46,13 +56,7 @@ def requires_readback(commit, pointer_changed, published):
     if pointer_changed == "true":
         return True
     target = signed_target(commit)
-    fields = ("target_artifact_id", "target_build_instance_id",
-              "expected_display_version", "expected_source_tree_sha256",
-              "expected_managed_file_count")
-    # All signed identities must match exactly; never infer equality from a version.
-    if any(k not in published or k not in target or
-           type(target[k]) is not type(published[k]) or target[k] != published[k]
-           for k in fields):
+    if not same_signed_identity(target, published):
         return True
     if agent.request_commit(agent.fetch) != commit:
         raise ValueError("The staging request was superseded")

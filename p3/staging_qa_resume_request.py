@@ -139,9 +139,19 @@ def delivery_metadata(raw, tree, receipt):
     return m
 
 
+def require_main_snapshot(request, expected):
+    """The verified checkout is reusable only while protected main is unchanged."""
+    ref = request('/git/ref/heads/main')
+    need(type(ref) is dict and ref.get('ref') == 'refs/heads/main' and
+         type(ref.get('object')) is dict and ref['object'].get('type') == 'commit' and
+         re.fullmatch('[0-9a-f]{40}', expected) and ref['object'].get('sha') == expected,
+         'QA_DELIVERY_MAIN_CHANGED')
+
+
 def auto_relay(event, env, now, *, pointer, metadata, target, published, plan_hash,
-               active, evidence_present, dispatch, clock=time.monotonic, sleep=time.sleep):
+               active, evidence_present, dispatch, snapshot, clock=time.monotonic, sleep=time.sleep):
     head, tree, receipt, created = delivery_event(event, env, now)
+    snapshot()
     commit = pointer().get('candidate_commit')
     if commit is None:
         return 'QA_DELIVERY_NO_CANDIDATE'
@@ -151,7 +161,7 @@ def auto_relay(event, env, now, *, pointer, metadata, target, published, plan_ha
     signed = target(commit)
     if signed['expected_source_tree_sha256'] != tree:
         return 'QA_DELIVERY_OTHER_CANDIDATE'
-    if published(commit):
+    if published(signed):
         return 'QA_DELIVERY_ALREADY_PUBLISHED'
     m = delivery_metadata(metadata(head), tree, receipt)
     need(plan_hash(signed) == m['plan_sha256'], 'QA_DELIVERY_PLAN_MISMATCH')
@@ -168,8 +178,7 @@ def auto_relay(event, env, now, *, pointer, metadata, target, published, plan_ha
     if evidence_present(commit, created):
         return 'QA_DELIVERY_ORIGINAL_EVIDENCE_PRESENT'
     need(pointer() == expected, 'QA_DELIVERY_SUPERSEDED')
-    if published(commit):
-        return 'QA_DELIVERY_ALREADY_PUBLISHED'
+    snapshot()  # Detect any protected-main drift since the signed reads.
     dispatch(commit)
     return 'QA_DELIVERY_DISPATCH_ACCEPTED_NOT_QA_APPROVAL'
 
@@ -268,8 +277,8 @@ def main():
         sys.path.insert(0, str(Path('.github/scripts').resolve()))
         from verify_release import verify_package
         # Use only original protected code and signed manifests/plans.
-        def published(commit):
-            return not rb.requires_readback(commit, 'false', verify_package())
+        def published(signed):
+            return rb.same_signed_identity(signed, verify_package())
         def plan_hash(target):
             p, sig, _, _ = policy.paths(target)
             raw = Path(p).read_bytes()
@@ -281,7 +290,7 @@ def main():
             target=rb.signed_target, published=published, plan_hash=plan_hash,
             active=lambda: active_original_runs(request),
             evidence_present=lambda commit, since: recent_evidence(request,commit,since),
-            dispatch=dispatch)
+            dispatch=dispatch, snapshot=lambda: require_main_snapshot(request,head))
     else:
         result = relay(event, env, now, pointer=pointer,
                        active=lambda: active_original_runs(request), dispatch=dispatch)

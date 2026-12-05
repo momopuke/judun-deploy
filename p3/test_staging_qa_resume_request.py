@@ -145,12 +145,13 @@ class DeliveryTests(unittest.TestCase):
         self.plan_hash = Mock(return_value=self.plan)
         self.active = Mock(return_value=False)
         self.evidence = Mock(return_value=False)
+        self.snapshot = Mock()
         self.dispatch = Mock()
         self.t = 0
     def run_auto(self):
         return r.auto_relay(self.event,self.env,NOW,pointer=self.pointer,metadata=self.metadata,
             target=self.target,published=self.published,plan_hash=self.plan_hash,active=self.active,
-            evidence_present=self.evidence,dispatch=self.dispatch,clock=lambda:self.t,
+            evidence_present=self.evidence,dispatch=self.dispatch,snapshot=self.snapshot,clock=lambda:self.t,
             sleep=lambda n:setattr(self,'t',self.t+n))
     def reject(self):
         with self.assertRaises(ValueError):
@@ -160,6 +161,30 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.run_auto(),'QA_DELIVERY_DISPATCH_ACCEPTED_NOT_QA_APPROVAL')
         self.dispatch.assert_called_once_with(C)
         self.assertEqual(self.t,0)
+        self.target.assert_called_once_with(C)
+        self.published.assert_called_once_with(self.target.return_value)
+        self.plan_hash.assert_called_once_with(self.target.return_value)
+        self.assertEqual(self.snapshot.call_count,2)
+    def test_main_drift_before_dispatch_stops_without_reverification(self):
+        self.snapshot.side_effect=[None, ValueError('QA_DELIVERY_MAIN_CHANGED')]
+        self.reject()
+        self.target.assert_called_once_with(C)
+        self.published.assert_called_once()
+    def test_main_drift_at_entry_never_reads_candidate(self):
+        self.snapshot.side_effect=ValueError('QA_DELIVERY_MAIN_CHANGED')
+        self.reject()
+        self.target.assert_not_called()
+        self.published.assert_not_called()
+    def test_main_snapshot_exact_ref_and_commit(self):
+        obj={'ref':'refs/heads/main','object':{'type':'commit','sha':C}}
+        read=Mock(return_value=obj)
+        r.require_main_snapshot(read,C)
+        read.assert_called_once_with('/git/ref/heads/main')
+        for bad in ({'ref':'refs/heads/other','object':obj['object']},
+                    {'ref':'refs/heads/main','object':{'type':'tag','sha':C}},
+                    {'ref':'refs/heads/main','object':{'type':'commit','sha':'b'*40}}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError,'QA_DELIVERY_MAIN_CHANGED'):
+                r.require_main_snapshot(Mock(return_value=bad),C)
     def test_race_active_then_expired_recovers(self):
         self.active.side_effect=[True,False]
         self.assertEqual(self.run_auto(),'QA_DELIVERY_DISPATCH_ACCEPTED_NOT_QA_APPROVAL')

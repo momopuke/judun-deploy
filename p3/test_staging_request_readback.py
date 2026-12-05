@@ -157,3 +157,13 @@ class StagingReadbackTest(unittest.TestCase):
             target.side_effect = ValueError("signature invalid")
             with self.assertRaisesRegex(ValueError, "signature invalid"):
                 readback.requires_readback(self.commit, "false", signed)
+
+    def test_compare_verified_identity_never_accepts_partial_or_bool_count(self):
+        signed = dict(target_artifact_id="fixture",target_build_instance_id="build",
+                      expected_display_version="v1.2.204",expected_source_tree_sha256="a"*64,
+                      expected_managed_file_count=1)
+        self.assertTrue(readback.same_signed_identity(signed,dict(signed)))
+        self.assertFalse(readback.same_signed_identity(signed,{**signed,"expected_managed_file_count":True}))
+        self.assertFalse(readback.same_signed_identity({},{}))
+        for key in signed:
+            self.assertFalse(readback.same_signed_identity(signed,{k:v for k,v in signed.items() if k!=key}))
