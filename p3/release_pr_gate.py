@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import direct_deploy_publish as release
 import stage_oidc_client as oidc
 import feature_gate_policy as feature_policy
+import staging_deploy_request as stage
 
 
 MANIFEST = "channel/stable.json"
@@ -22,6 +23,7 @@ KEY = "keys/release_signing_public.pem"
 CONTEXT = "judun/release-gate"
 GIT_SHA = re.compile(r"[0-9a-f]{40}\Z")
 RELEASE_ROOTS = {"channel", "keys", "releases"}
+STAGE_REQUEST = "ops/staging-request.json"
 
 
 def git(*args):
@@ -89,6 +91,55 @@ def verify_stage_with_bounded_retry(candidate, **options):
             retry_sleep(max(2, int(delay or 0)))
 
 
+def verify_staging_selection(base, head, changes, same_repository):
+    """Check an atomic signed plan + pointer using only trusted-base code."""
+    if not same_repository:
+        release.deny("PR_STAGING_FORK_FORBIDDEN")
+    expected = {STAGE_REQUEST: "M" if git("ls-tree", "-z", base, "--", STAGE_REQUEST) else "A"}
+    commit = stage.request_commit(lambda _, limit: read_blob(head, STAGE_REQUEST, limit))
+    if commit is None:
+        if changes != expected:
+            release.deny("PR_STAGING_FILE_SET")
+        return "staging selection PR"
+    if len(changes) not in (1, 3):
+        release.deny("PR_STAGING_FILE_SET")
+    try:
+        kind = git("cat-file", "-t", commit).strip()
+    except subprocess.CalledProcessError:
+        git("fetch", "--no-tags", "origin", commit)
+        kind = git("cat-file", "-t", commit).strip()
+    if kind != b"commit":
+        release.deny("PR_STAGING_COMMIT_REQUIRED")
+    key = read_blob(base, KEY, 4096)
+    if hashlib.sha256(key).hexdigest() != release.RELEASE_KEY_SHA256:
+        release.deny("PR_INVALID_PINNED_KEY")
+    with tempfile.TemporaryDirectory(prefix="judun-stage-pr-") as directory:
+        work = Path(directory)
+        public_key = work / "public.pem"
+        public_key.write_bytes(key)
+        manifest, item, _ = stage.signed_candidate(
+            read_blob(commit, "staging/candidate.json", 8192),
+            read_blob(commit, "staging/candidate.json.sig.b64", 1024), work, public_key)
+    target = {"target_artifact_id": item.artifact_id, "target_build_instance_id": item.build_instance_id,
+              "expected_display_version": "v" + item.version,
+              "expected_source_tree_sha256": item.source_tree_sha256,
+              "expected_managed_file_count": item.file_count}
+    plan, sig = feature_policy.paths(target)[:2]
+    if len(changes) == 3:
+        expected.update({plan: "A", sig: "A"})
+        if any(git("ls-tree", "-z", base, "--", path) for path in (plan, sig)):
+            release.deny("PR_STAGING_PLAN_ALREADY_REGISTERED")
+    if changes != expected:
+        release.deny("PR_STAGING_FILE_SET")
+    if feature_policy.required(target, lambda path: bool(git("ls-tree", "-z", head, "--", path))):
+        feature_policy.verify_plan(target, read_blob(head, plan, 8192),
+                                   read_blob(head, sig, 1024), key, pin=release.RELEASE_KEY_SHA256)
+    if hashlib.sha256(read_blob(commit, "staging/candidate.cms", stage.MAX_CMS)).hexdigest() != manifest["cms_sha256"]:
+        release.deny("PR_STAGING_CMS_SHA")
+    print("PR_EXACT_STAGING_SELECTION_VERIFIED", commit, item.source_tree_sha256, flush=True)
+    return "staging selection PR"
+
+
 def classify_and_verify(base, head, same_repository, *,
                         check_live=True, check_stage=False):
     """Return the checked scope. Never execute files from head."""
@@ -105,6 +156,8 @@ def classify_and_verify(base, head, same_repository, *,
     if len(changes) != len(fields) // 2:
         release.deny("PR_DUPLICATE_FILE_CHANGE")
     if not any(path.split("/", 1)[0] in RELEASE_ROOTS for path in changes):
+        if STAGE_REQUEST in changes:
+            return verify_staging_selection(base, head, changes, same_repository)
         return "non-release PR"
     if not same_repository:
         release.deny("PR_RELEASE_FORK_FORBIDDEN")
@@ -197,6 +250,10 @@ def run():
             for path in (MANIFEST, SIGNATURE, KEY, *feature_policy.paths(target)):
                 if git("ls-tree", "-z", latest, "--", path) != git("ls-tree", "-z", base, "--", path):
                     release.deny("PR_BASE_RELEASE_CHANGED")
+        elif scope == "staging selection PR":
+            git("fetch", "--no-tags", "origin", "+refs/heads/main:refs/judun/gate-base")
+            if git("rev-parse", "refs/judun/gate-base").decode("ascii").strip() != base:
+                release.deny("PR_STAGING_BASE_CHANGED")
     except Exception as error:
         status("failure", "Release boundary rejected; inspect verification run")
         if str(error).startswith("DIRECT_DEPLOY_"):

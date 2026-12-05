@@ -167,9 +167,11 @@ jobs:
               "ops/JUDUN_STAGE_OIDC_GATEWAY.md",
               "P0_UNIFIED_README.md",
           }
+          plans = {name for name in changed if re.fullmatch(
+              r'ops/feature-qa-plans/[a-f0-9]{64}\.json(?:\.sig\.b64)?', name)}
           forbidden = [
               name for name in changed
-              if not name.startswith(allowed) and name not in exact
+              if not name.startswith(allowed) and name not in exact and name not in plans
           ]
           # Enforce pre-merge scope on PRs and non-main branches as before.
           # On protected main, a legitimate signed release may be in a push
@@ -178,6 +180,11 @@ jobs:
           if not trusted_main:
               if forbidden:
                   raise SystemExit("RELEASE_BOUNDARY_FAILURE: " + repr(forbidden))
+              if plans:
+                  manifests = {name for name in plans if name.endswith('.json')}
+                  if (len(manifests) != 1 or plans != manifests | {name+'.sig.b64' for name in manifests}
+                          or set(changed) != plans | {'ops/staging-request.json'}):
+                      raise SystemExit('STAGING_PLAN_POINTER_MUST_BE_ATOMIC')
               if "ops/maintenance-request.json" in changed and set(changed) != {"ops/maintenance-request.json"}:
                   raise SystemExit("MAINTENANCE_POINTER_MUST_BE_ONLY_CHANGE")
           historical_home_changed = any(name.startswith('p0/') or name in {'p3/home_entry_patch.py', 'p3/test_home_entry_patch.py'} for name in changed)

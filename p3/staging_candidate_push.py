@@ -1,6 +1,5 @@
 """Transfer the original signed staging package in one Git push from a release checkout."""
 import argparse
-import base64
 import hashlib
 import os
 from pathlib import Path
@@ -9,7 +8,7 @@ import subprocess
 import tempfile
 from zipfile import ZipFile
 
-import feature_qa_contract as feature
+import feature_gate_policy as policy
 import staging_deploy_request as stage
 
 REMOTE = "https://github.com/momopuke/judun-deploy.git"
@@ -29,6 +28,15 @@ def prepare(package, base, expected_tree):
         raise ValueError("Base is not a commit")
     with ZipFile(package) as archive:
         files = {}
+        packaged_plan = {}
+        for name, limit in {"feature-plan.json": 8192, "feature-plan.json.sig.b64": 1024}.items():
+            matches = [f for f in archive.infolist() if f.filename == name]
+            if matches:
+                if len(matches) != 1 or not 0 < matches[0].file_size <= limit:
+                    raise ValueError("Ambiguous or oversized signed plan")
+                packaged_plan[name] = archive.read(matches[0])
+        if len(packaged_plan) not in (0, 2):
+            raise ValueError("Incomplete signed plan package")
         for name, limit in SIZES.items():
             matches = [f for f in archive.infolist() if f.filename in (name, "staging/" + name)]
             if len(matches) != 1 or not 0 < matches[0].file_size <= limit:
@@ -42,14 +50,26 @@ def prepare(package, base, expected_tree):
         if (target.source_tree_sha256 != expected_tree or
                 hashlib.sha256(files["candidate.cms"]).hexdigest() != manifest["cms_sha256"]):
             raise ValueError("Staging source tree or CMS mismatch")
-        plan_path = base + ":ops/feature-qa-plans/" + expected_tree
-        plan = git("show", plan_path + ".json")
-        sig = git("show", plan_path + ".json.sig.b64")
-        feature.verify_signature(plan, base64.b64decode(b"".join(sig.split()), validate=True), key.read_bytes())
-        identity = dict(manifest["target"])
-        identity["count"] = identity.pop("file_count")
-        if feature.decode(plan).get("identity") != identity:
-            raise ValueError("Registered plan does not name this candidate")
+        signed_target = {"target_artifact_id": target.artifact_id,
+                         "target_build_instance_id": target.build_instance_id,
+                         "expected_display_version": "v" + target.version,
+                         "expected_source_tree_sha256": target.source_tree_sha256,
+                         "expected_managed_file_count": target.file_count}
+        plan_path, sig_path = policy.paths(signed_target)[:2]
+        names = (plan_path, sig_path)
+        exists = tuple(bool(git("ls-tree", "-z", base, "--", name)) for name in names)
+        if exists == (True, True):
+            plan, sig = (git("show", base + ":" + name) for name in names)
+            if packaged_plan and (plan, sig) != (packaged_plan["feature-plan.json"],
+                                                  packaged_plan["feature-plan.json.sig.b64"]):
+                raise ValueError("Registered plan differs from the signed package")
+        elif exists == (False, False) and packaged_plan:
+            plan, sig = packaged_plan["feature-plan.json"], packaged_plan["feature-plan.json.sig.b64"]
+        else:
+            raise ValueError("Missing or incomplete signed plan")
+        # The plan can travel with the later protected pointer PR. Candidate
+        # branch still contains only three signed/encrypted staging files.
+        policy.verify_plan(signed_target, plan, sig, key.read_bytes(), pin=stage.KEY_SHA256)
         # Use a private index. Only the three verified byte strings enter Git.
         env = dict(os.environ, GIT_INDEX_FILE=str(root / "index"))
         git("read-tree", base, env=env)
@@ -102,7 +122,7 @@ def publish(base, tree, branch, remote=REMOTE):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path)
-    parser.add_argument("--base", required=True, help="Protected main commit containing the signed QA plan")
+    parser.add_argument("--base", required=True, help="Current protected main commit; signed plan in ZIP or already registered")
     parser.add_argument("--expected-tree", required=True, help="Independently reviewed source tree SHA-256")
     parser.add_argument("--push", action="store_true", help="Publish only the immutable candidate branch")
     args = parser.parse_args()

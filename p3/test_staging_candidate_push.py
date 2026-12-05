@@ -34,12 +34,8 @@ class StageTransferTests(unittest.TestCase):
         key_patch = patch.object(sender.stage, "KEY_SHA256", pin)
         key_patch.start()
         self.addCleanup(key_patch.stop)
-        verify = sender.feature.verify_signature
-        verify_patch = patch.object(sender.feature, "verify_signature", lambda r, s, p: verify(r, s, p, pin))
-        verify_patch.start()
-        self.addCleanup(verify_patch.stop)
         self.tree = "a" * 64
-        identity = dict(version="1.2.204", artifact_id="TEST", build_instance_id="INSTANCE",
+        identity = dict(version="1.2.204", artifact_id="JUDUN-1.2.204-TEST", build_instance_id="1.2.204-TEST",
                         source_tree_sha256=self.tree, file_count=98)
 
         def signature(raw):
@@ -52,7 +48,12 @@ class StageTransferTests(unittest.TestCase):
         manifest = json.dumps(dict(schema=sender.stage.SCHEMA, target=identity, base_snapshot="BASE-" + "b" * 64,
                                    zip_sha256="c" * 64, cms_sha256=hashlib.sha256(cms).hexdigest())).encode()
         identity["count"] = identity.pop("file_count")
-        plan = json.dumps({"identity": identity}).encode()
+        plan = json.dumps({"schema":"judun.feature-qa-plan.v2", "identity": identity,
+                           "checks":["vendor_markup","native_model_trace","preview_110"],
+                           "target_model":"gemini-fixture", "max_preview_seconds":110,
+                           "model_policy":"functional_core_with_signed_routes",
+                           "allowed_core_models":["gemini-fixture"]}).encode()
+        self.plan = {"feature-plan.json": plan, "feature-plan.json.sig.b64": signature(plan)}
         path = Path("ops/feature-qa-plans") / (self.tree + ".json")
         path.parent.mkdir(parents=True)
         path.write_bytes(plan)
@@ -108,3 +109,37 @@ class StageTransferTests(unittest.TestCase):
                 self.write_package()
                 with self.assertRaises(ValueError):
                     self.prepare()
+
+
+    def test_transfer_before_plan_registration_uses_original_packaged_plan(self):
+        sender.git("rm", "-r", "ops/feature-qa-plans")
+        sender.git("commit", "-qm", "No registered plan")
+        self.base = sender.git("rev-parse", "HEAD").decode().strip()
+        sender.git("push", "-q", self.remote, "main")
+        with self.assertRaisesRegex(ValueError, "signed plan"):
+            self.prepare()
+        self.files.update(self.plan)
+        self.write_package()
+        tree, branch = self.prepare()
+        commit = sender.publish(self.base, tree, branch, self.remote)
+        self.assertEqual(sender.publish(self.base, tree, branch, self.remote), commit)
+        changes = sender.git("diff-tree", "-r", "--no-commit-id", "--name-only",
+                             self.base, commit).decode().splitlines()
+        self.assertEqual(changes, sorted("staging/" + name for name in sender.SIZES))
+        self.files["feature-plan.json"] += b" "
+        self.write_package()
+        with self.assertRaisesRegex(ValueError, "SIGNATURE_INVALID"):
+            self.prepare()
+
+    def test_registered_plan_and_package_must_match_exactly(self):
+        self.files.update(self.plan)
+        self.write_package()
+        self.prepare()
+        self.files["feature-plan.json"] += b" "
+        self.write_package()
+        with self.assertRaisesRegex(ValueError, "differs"):
+            self.prepare()
+        del self.files["feature-plan.json.sig.b64"]
+        self.write_package()
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            self.prepare()
