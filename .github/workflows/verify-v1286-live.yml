@@ -23,6 +23,10 @@ on:
       - "ops/maintenance-request.json"
   issue_comment:
     types: [created]
+  workflow_run:
+    workflows: ['Judun encrypted feature QA delivery']
+    types: [completed]
+    branches: ['judun-feature-qa-evidence/**']
   workflow_dispatch:
     inputs:
       qa_candidate_commit:
@@ -34,25 +38,26 @@ on:
 concurrency:
   # Explicit receipt continuation must never cancel an actual production
   # verification. Serialize these read-only requests independently.
-  group: ${{ github.event_name == 'issue_comment' && (github.repository_id == '1404145305' && github.actor_id == '126347129' && github.event.issue.number == 22 && startsWith(github.event.comment.body, 'JUDUN_QA_RESUME ') && 'judun-qa-comment-relay' || format('judun-ignored-comment-{0}', github.run_id)) || (github.event_name == 'workflow_dispatch' && inputs.qa_candidate_commit != '' && 'judun-qa-readback' || format('judun-production-verification-{0}', github.ref)) }}
-  cancel-in-progress: ${{ github.event_name != 'issue_comment' && (github.event_name != 'workflow_dispatch' || inputs.qa_candidate_commit == '') }}
+  group: ${{ github.event_name == 'workflow_run' && (github.event.workflow_run.workflow_id == 438849515 && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.actor.id == 126347129 && 'judun-qa-comment-relay' || format('judun-ignored-delivery-{0}', github.run_id)) || github.event_name == 'issue_comment' && (github.repository_id == '1404145305' && github.actor_id == '126347129' && github.event.issue.number == 22 && startsWith(github.event.comment.body, 'JUDUN_QA_RESUME ') && 'judun-qa-comment-relay' || format('judun-ignored-comment-{0}', github.run_id)) || (github.event_name == 'workflow_dispatch' && inputs.qa_candidate_commit != '' && 'judun-qa-readback' || format('judun-production-verification-{0}', github.ref)) }}
+  cancel-in-progress: ${{ github.event_name != 'issue_comment' && github.event_name != 'workflow_run' && (github.event_name != 'workflow_dispatch' || inputs.qa_candidate_commit == '') }}
 
 permissions:
   contents: read
 
 jobs:
   qa-comment-relay:
-    # No OIDC, deployment, signer or production access. Only the original owner
-    # may request the existing exact-candidate read-only dispatch.
-    if: github.event_name == 'issue_comment' && github.repository_id == '1404145305' && github.actor_id == '126347129' && github.event.issue.number == 22 && !github.event.issue.pull_request && startsWith(github.event.comment.body, 'JUDUN_QA_RESUME ')
+    # Only protected main code runs here. Source delivery is a wakeup hint,
+    # never executable code, host access, OIDC or release approval.
+    if: github.repository_id == '1404145305' && ((github.event_name == 'issue_comment' && github.actor_id == '126347129' && github.event.issue.number == 22 && !github.event.issue.pull_request && startsWith(github.event.comment.body, 'JUDUN_QA_RESUME ')) || (github.event_name == 'workflow_run' && github.event.workflow_run.workflow_id == 438849515 && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.actor.id == 126347129 && github.event.workflow_run.run_attempt == 1))
     runs-on: ubuntu-24.04
-    timeout-minutes: 2
+    timeout-minutes: 4
     permissions:
       contents: read
       actions: write
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Dispatch existing exact-candidate QA continuation once
         env:
@@ -60,7 +65,7 @@ jobs:
         run: python3 -I -B p3/staging_qa_resume_request.py
 
   classify-push:
-    if: github.event_name != 'issue_comment'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     outputs:
