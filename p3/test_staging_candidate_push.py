@@ -312,7 +312,7 @@ class StageTransferTests(unittest.TestCase):
             sender.read_chunks(folder,sha)
 
     def test_fixed_transfer_template_uses_only_protected_source(self):
-        template = Path(__file__).resolve().parent.parent/"ops/stage-chunk-assembly.template.yml"
+        template = Path(__file__).resolve().parent/"stage-chunk-assembly.template.yml"
         s = template.read_text()
         self.assertIn("ref: ${{ github.sha }}\n          path: transfer\n          persist-credentials: false",s)
         self.assertIn("ref: ${{ steps.request.outputs.base }}\n          path: trusted",s)
@@ -324,7 +324,7 @@ class StageTransferTests(unittest.TestCase):
         self.assertNotIn('v204',s)
 
     def test_fixed_transfer_template_validates_structured_request_and_current_main(self):
-        template = Path(__file__).resolve().parent.parent/"ops/stage-chunk-assembly.template.yml"
+        template = Path(__file__).resolve().parent/"stage-chunk-assembly.template.yml"
         script = textwrap.dedent(template.read_text().split("python3 -I -B - <<'PY'\n",1)[1].split("          PY",1)[0])
         root=Path('transfer/stage-transfer')
         (root/'chunks').mkdir(parents=True)
