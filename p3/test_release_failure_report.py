@@ -398,6 +398,52 @@ class FailureReportTest(unittest.TestCase):
         self.assertIn("if: needs.classify-push.outputs.signed_release_changed == 'true'",workflow)
         self.assertIn("run: sleep 65",workflow)
 
+    def test_exact_qa_continuation_is_readonly_and_does_not_cancel_production(self):
+        workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
+        block = workflow.split('  classify-push:', 1)[1].split('  verify:', 1)[0]
+        script = textwrap.dedent(block.split("          python3 - <<'PY'\n", 1)[1].split('          PY', 1)[0])
+        for candidate, ref, pointer, expected in (
+            ('', 'refs/heads/main', SHA, 'full'),
+            (SHA, 'refs/heads/main', SHA, 'qa'),
+            ('b'*40, 'refs/heads/main', SHA, None),
+            (SHA, 'refs/heads/other', SHA, None),
+            ('bad', 'refs/heads/main', SHA, None),
+            (SHA, 'refs/heads/main', None, None),
+        ):
+            with self.subTest(candidate=candidate, ref=ref, pointer=pointer), tempfile.TemporaryDirectory() as directory:
+                root=Path(directory); repo=root/'repo'; repo.mkdir()
+                def git(*args):
+                    return subprocess.check_output(['git','-C',str(repo),*args],
+                        stderr=subprocess.PIPE,text=True,timeout=10).strip()
+                git('init','-q','-b','main')
+                git('config','user.name','Fixture');git('config','user.email','fixture@example.invalid')
+                (repo/'ops').mkdir()
+                (repo/'ops/staging-request.json').write_text(__import__('json').dumps({'candidate_commit':pointer}))
+                git('add','.');git('commit','-qm','base')
+                head=git('rev-parse','HEAD');out=root/'output'
+                env=dict(os.environ,EVENT_KIND='workflow_dispatch',HEAD_SHA=head,GITHUB_REF=ref,
+                         QA_CANDIDATE_INPUT=candidate,GITHUB_OUTPUT=str(out))
+                result=subprocess.run(['python3','-c',script],cwd=repo,env=env,capture_output=True,text=True,timeout=10)
+                if expected is None:
+                    self.assertNotEqual(result.returncode,0)
+                    self.assertFalse(out.exists())
+                    continue
+                self.assertEqual(result.returncode,0,result.stderr)
+                flags=dict(line.split('=') for line in out.read_text().splitlines())
+                self.assertEqual(flags['qa_candidate'],SHA if expected=='qa' else '')
+                self.assertEqual(flags['signed_release_changed'],str(expected=='full').lower())
+                self.assertEqual(flags['full_smoke'],str(expected=='full').lower())
+                self.assertEqual(flags['staging_request_changed'],'false')
+                self.assertEqual(flags['maintenance_only'],'false')
+        self.assertIn("'judun-qa-readback' || format('judun-production-verification-{0}'", workflow)
+        self.assertIn("cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || inputs.qa_candidate_commit == '' }}", workflow)
+        verify=workflow.split('  verify:',1)[1].split('  postrelease-guard-offline:',1)[0]
+        self.assertIn("&& needs.classify-push.outputs.qa_candidate == ''",verify)
+        stage=workflow.split('      - name: Read the protected staging request',1)[1].split('      - name: Attest live staging',1)[0]
+        self.assertIn("commit != exact or request_commit(fetch) != exact",stage)
+        self.assertIn("requires_readback(commit",stage)
+        self.assertIn("run: sleep 65",workflow)
+
     def test_release_scope_from_one_real_git_diff(self):
         workflow = (HERE.parent / '.github/workflows/verify-v1286-live.yml').read_text()
         block = workflow.split('  classify-push:', 1)[1].split('  verify:', 1)[0]
