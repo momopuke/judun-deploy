@@ -1,0 +1,35 @@
+name: Judun encrypted feature QA delivery
+on:
+  push:
+    branches: ['judun-feature-qa-evidence/**']
+permissions:
+  contents: read
+jobs:
+  envelope:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Validate ciphertext-only metadata (not acceptance)
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,re
+          m=json.loads(pathlib.Path('metadata.json').read_text()); p=pathlib.Path('evidence.cms')
+          assert set(m)=={'schema','tree','native_receipt_sha256','feature_receipt_sha256','plan_sha256','ciphertext_sha256','ciphertext_bytes','recipient_cert_der_sha256'}
+          assert m['schema']=='judun.feature-qa-cms.v1'
+          for k in set(m)-{'schema','ciphertext_bytes'}:assert re.fullmatch('[a-f0-9]{64}',m[k])
+          assert m['recipient_cert_der_sha256']=='f328e4787ba44d6c8a38cfec942f0b5b8f3d8f22312fbb22cbb6ea4a5597f27d'
+          assert os.environ['GITHUB_REF']=='refs/heads/judun-feature-qa-evidence/'+m['tree']+'-'+m['feature_receipt_sha256']
+          assert 0<p.stat().st_size==m['ciphertext_bytes']<=327680 and hashlib.sha256(p.read_bytes()).hexdigest()==m['ciphertext_sha256']
+          assert set(x.name for x in pathlib.Path('.').iterdir())=={'.git','.github','evidence.cms','metadata.json'}
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: judun-encrypted-feature-qa-envelope
+          path: |
+            evidence.cms
+            metadata.json
+          retention-days: 3
+          if-no-files-found: error
