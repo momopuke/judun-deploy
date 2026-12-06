@@ -427,6 +427,62 @@ class SignedChannelPublisherTests(TestCase):
                             ValueError, "DIRECT_DEPLOY_PUBLISHED_BUT_VPS_DEPLOYMENT_NOT_VERIFIED"):
                         pub.verify_target_live(info, attempts=1, interval=0)
 
+    def test_live_timing_observes_existing_retry_and_all_four_checks(self):
+        manifest, _, _ = self.sample()
+        target = json.loads(manifest)
+        build = {"artifact_id": target["target_artifact_id"],
+                 "build_instance_id": target["target_build_instance_id"],
+                 "version": "1.2.127", "display_version": "v1.2.127",
+                 "status": "ok", "manifest_status": "ok", "payment_mode": "ecpay_live",
+                 "source_tree_sha256": "a"*64}
+        deep = build | {"deep_verified": True, "mismatch_count": 0,
+                        "files_verified": 81, "manifest_file_count": 81}
+        states = {"/health/build": build, "/health/artifact?deep=true": deep,
+                  "/health/ready": {"status": "ready", "version": "1.2.127"}}
+        calls, events, sleeps = [], [], []
+        clock = [100.0]
+        def get(path):
+            calls.append(path)
+            clock[0] += 0.25
+            if len(calls) == 1:
+                pub.deny("LIVE_HTTP_502")
+            if len(calls) == 2:
+                return build | {"version":"1.2.126"}
+            return states[path]
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+        with mock.patch.object(pub.time,"monotonic",side_effect=lambda:clock[0]), mock.patch.object(pub.time,"sleep",side_effect=sleep):
+            result=pub.verify_target_live(target,getter=get,attempts=3,timing=events.append)
+        self.assertEqual(result["managed_files"],81)
+        self.assertEqual(calls,["/health/build","/health/build","/health/build",
+                                "/health/artifact?deep=true","/health/ready","/health/build"])
+        self.assertEqual(sleeps,[10,10])
+        self.assertEqual([e["result"] for e in events],["RETRY","RETRY","PASS"])
+        self.assertEqual([e["reason"] for e in events],[
+            "DIRECT_DEPLOY_LIVE_HTTP_502","DIRECT_DEPLOY_LIVE_TARGET_BUILD_MISMATCH","NONE"])
+        self.assertEqual(events[-1]["phase_ms"],dict.fromkeys(
+            ("build","deep","ready","build_reconfirm"),250))
+        self.assertEqual(events[-1]["elapsed_ms"],21500)
+        self.assertEqual(events[0]["retry_delay_ms"],10000)
+
+    def test_live_timing_hold_is_sanitized_and_auth_failure_never_retries(self):
+        manifest, _, _ = self.sample()
+        target=json.loads(manifest)
+        for message,expected in (("DIRECT_DEPLOY_LIVE_HTTP_403","DIRECT_DEPLOY_LIVE_HTTP_403"),
+                                 ("private response body","UNCLASSIFIED")):
+            events=[]
+            with self.subTest(message=message), mock.patch.object(pub.time,"sleep") as sleep:
+                get=mock.Mock(side_effect=ValueError(message))
+                with self.assertRaisesRegex(ValueError,"PUBLISHED_BUT_VPS_DEPLOYMENT_NOT_VERIFIED"):
+                    pub.verify_target_live(target,getter=get,attempts=1 if expected=="UNCLASSIFIED" else 36,timing=events.append)
+                sleep.assert_not_called()
+                get.assert_called_once_with("/health/build")
+            self.assertEqual(events[0]["result"],"HOLD")
+            self.assertEqual(events[0]["reason"],expected)
+            self.assertEqual(events[0]["retry_delay_ms"],0)
+            self.assertNotIn("private response body",json.dumps(events))
+
     def test_post_publish_build_identity_drift_or_missing_tree_cannot_pass(self):
         m, _, _ = self.sample()
         info = json.loads(m)
