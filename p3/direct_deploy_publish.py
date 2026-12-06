@@ -128,6 +128,39 @@ def read_signed_bundle(path, expected_sha, pubkey):
     return manifest,signature,cms,parsed,review,review_sig
 
 
+CONNECTOR_EXPORT_MAX_BYTES = 1024 * 1024
+CONNECTOR_EXPORT_CHUNK = 2048
+
+
+def export_connector_package(path, package_sha, manifest, signature, cms, parsed, review, review_sig):
+    """Export only the five already validated Git-bound byte streams; no publication."""
+    import feature_gate_policy as policy
+    review_paths = policy.paths(parsed)[2:]
+    items = list(zip(review_paths, (review, review_sig))) + [
+        ("channel/stable.json", manifest),
+        ("channel/stable.json.sig.b64", signature),
+        (parsed["payload_path"], cms),
+    ]
+    if sum(len(data) for _, data in items) > CONNECTOR_EXPORT_MAX_BYTES:
+        deny("CONNECTOR_EXPORT_TOO_LARGE_USE_ORIGINAL_TRANSPORT")
+    rows, chunks = [], []
+    for name, data in items:
+        encoded = base64.b64encode(data).decode("ascii")
+        start = len(chunks)
+        chunks.extend(encoded[i:i+CONNECTOR_EXPORT_CHUNK]
+                      for i in range(0, len(encoded), CONNECTOR_EXPORT_CHUNK))
+        rows.append({"path":name,"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest(),
+                     "git_blob":git_blob_oid(data),"start":start,"count":len(chunks)-start})
+    header = {"schema":"judun-connector-export-v1","package_sha256":package_sha,
+              "files":rows,"chunk_count":len(chunks)}
+    # Never include private acceptance, credentials, or unencrypted payload.
+    # The text is transport only; receiver must verify exact hashes and original gate.
+    data = (json.dumps(header,sort_keys=True,separators=(",",":"))+"\n"+
+            "".join(f"JUDUN_CHUNK_{i:05d}:{chunk}\n" for i,chunk in enumerate(chunks))).encode("ascii")
+    with path.open("xb") as out:
+        out.write(data)
+
+
 def verify_registered_bundle_review(parsed, review, review_sig, pubkey, token, head, *, allow_missing=False):
     """Preflight the exact signed pair and plan on protected main.
     This never substitutes for the live OIDC proof in the original release gate.
@@ -907,6 +940,7 @@ def run():
     ap.add_argument("--public-key",required=True,type=Path)
     ap.add_argument("--signed-package",type=Path,help="Existing private six-file signed ZIP")
     ap.add_argument("--package-sha",help="Exact original ZIP SHA-256")
+    ap.add_argument("--connector-export",type=Path,help="With --check-package: export only five verified Git-bound byte streams, no network")
     ap.add_argument("--expected-base-artifact", required=True)
     ap.add_argument("--expected-source-tree-sha256", required=True)
     ap.add_argument("--candidate-acceptance", type=Path,
@@ -923,6 +957,8 @@ def run():
     ap.add_argument("--advance",action="store_true",
                     help="With --submit only: original owner waits for and merges exact protected PRs; not live acceptance")
     a = ap.parse_args()
+    if a.connector_export and not (a.check_package and a.signed_package):
+        ap.error("--connector-export requires --check-package with original signed ZIP")
     if a.advance and not (a.submit and a.signed_package):
         ap.error("--advance requires --submit with original signed ZIP")
     if a.signed_package:
@@ -951,6 +987,9 @@ def run():
             deny("EXPECTED_BASE_ARTIFACT")
         expected_target_integrity(parsed)
         if a.check_package:
+            if a.connector_export:
+                export_connector_package(a.connector_export,a.package_sha,manifest,sig,cms,parsed,*bundle_review)
+                print("CONNECTOR_EXPORT_CREATED_NOT_PUBLICATION",flush=True)
             return 0
         if a.publish and not a.candidate_acceptance and bundle_review is None:
             deny("CANDIDATE_ACCEPTANCE_FILE_REQUIRED")
