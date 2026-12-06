@@ -121,7 +121,7 @@ def active_original_runs(request):
     return False
 
 
-def delivery_event(event, env, now):
+def delivery_event(event, env, now, *, allow_failure=False):
     """Validate a fresh, exact original delivery completion. No source code runs."""
     repo, run = event['repository'], event['workflow_run']
     need(env.get('GITHUB_EVENT_NAME') == 'workflow_run' and
@@ -134,7 +134,7 @@ def delivery_event(event, env, now):
     need(run.get('workflow_id') == DELIVERY_ID and run.get('name') == DELIVERY_NAME and
          run.get('path') == '.github/workflows/feature-envelope.yml' and
          run.get('event') == 'push' and run.get('status') == 'completed' and
-         run.get('conclusion') == 'success' and run.get('run_attempt') == 1 and
+         run.get('conclusion') in (('success', 'failure', 'cancelled') if allow_failure else ('success',)) and run.get('run_attempt') == 1 and
          run['head_repository']['id'] == REPO_ID and run['repository']['id'] == REPO_ID,
          'QA_DELIVERY_WORKFLOW')
     for identity in (run['actor'], run['triggering_actor']):
@@ -177,7 +177,7 @@ def require_main_snapshot(request, expected):
 
 def auto_relay(event, env, now, *, pointer, metadata, target, published, plan_hash,
                active, evidence_present, dispatch, snapshot, clock=time.monotonic, sleep=time.sleep):
-    head, tree, receipt, created = delivery_event(event, env, now)
+    head, tree, receipt, created = delivery_event(event, env, now, allow_failure=True)
     snapshot()
     commit = pointer().get('candidate_commit')
     if commit is None:
@@ -190,6 +190,12 @@ def auto_relay(event, env, now, *, pointer, metadata, target, published, plan_ha
         return 'QA_DELIVERY_OTHER_CANDIDATE'
     if published(signed):
         return 'QA_DELIVERY_ALREADY_PUBLISHED'
+    if event['workflow_run']['conclusion'] != 'success':
+        # Failed delivery is diagnostic only. Bind it to the current signed
+        # candidate, then use the existing failure reporter; never dispatch.
+        need(pointer() == expected, 'QA_DELIVERY_SUPERSEDED')
+        snapshot()
+        raise ValueError('QA_DELIVERY_SOURCE_' + event['workflow_run']['conclusion'].upper() + '_HOLD')
     m = delivery_metadata(metadata(head), tree, receipt)
     need(plan_hash(signed) == m['plan_sha256'], 'QA_DELIVERY_PLAN_MISMATCH')
     # If the original observer is still finishing, let it finish instead of
@@ -254,7 +260,10 @@ def main():
     # Before any authenticated network request, validate the actual owner event.
     now = dt.datetime.now(dt.timezone.utc)
     automatic = env.get('GITHUB_EVENT_NAME') == 'workflow_run'
-    (delivery_event if automatic else candidate)(event, env, now)
+    if automatic:
+        delivery_event(event, env, now, allow_failure=True)
+    else:
+        candidate(event, env, now)
     head = env.get('GITHUB_SHA', '')
     need(re.fullmatch('[0-9a-f]{40}', head) and
          subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, timeout=10).strip() == head,

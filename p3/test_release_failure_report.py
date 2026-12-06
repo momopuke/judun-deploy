@@ -469,6 +469,9 @@ class FailureReportTest(unittest.TestCase):
         relay=workflow.split('  qa-comment-relay:',1)[1].split('  classify-push:',1)[0]
         self.assertIn("github.actor_id == '126347129'",relay)
         self.assertIn("github.event.issue.number == 22",relay)
+        for conclusion in ('success','failure','cancelled'):
+            self.assertIn("github.event.workflow_run.conclusion == '"+conclusion+"'",relay)
+        self.assertIn("github.event.workflow_run.run_attempt == 1",relay)
         self.assertIn("actions: write",relay)
         self.assertNotIn("id-token:",relay)
         self.assertNotIn("contents: write",relay)

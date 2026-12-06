@@ -48,7 +48,7 @@ jobs:
   qa-comment-relay:
     # Only protected main code runs here. Source delivery is a wakeup hint,
     # never executable code, host access, OIDC or release approval.
-    if: github.repository_id == '1404145305' && ((github.event_name == 'issue_comment' && github.actor_id == '126347129' && github.event.issue.number == 22 && !github.event.issue.pull_request && startsWith(github.event.comment.body, 'JUDUN_QA_RESUME ')) || (github.event_name == 'workflow_run' && github.event.workflow_run.workflow_id == 438849515 && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.actor.id == 126347129 && github.event.workflow_run.run_attempt == 1))
+    if: github.repository_id == '1404145305' && ((github.event_name == 'issue_comment' && github.actor_id == '126347129' && github.event.issue.number == 22 && !github.event.issue.pull_request && startsWith(github.event.comment.body, 'JUDUN_QA_RESUME ')) || (github.event_name == 'workflow_run' && github.event.workflow_run.workflow_id == 438849515 && (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled') && github.event.workflow_run.actor.id == 126347129 && github.event.workflow_run.run_attempt == 1))
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     permissions:

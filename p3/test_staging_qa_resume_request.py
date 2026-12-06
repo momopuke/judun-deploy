@@ -290,8 +290,38 @@ class DeliveryTests(unittest.TestCase):
         self.event['workflow_run']['head_branch']='main'
         self.reject()
     def test_source_failure(self):
+        for conclusion in ('failure','cancelled'):
+            with self.subTest(conclusion=conclusion):
+                self.event['workflow_run']['conclusion']=conclusion
+                with self.assertRaisesRegex(ValueError,'QA_DELIVERY_SOURCE_'+conclusion.upper()+'_HOLD'):
+                    self.run_auto()
+        self.metadata.assert_not_called(); self.active.assert_not_called()
+        self.evidence.assert_not_called(); self.dispatch.assert_not_called()
+
+    def test_failed_delivery_of_other_or_published_candidate_is_ignored(self):
         self.event['workflow_run']['conclusion']='failure'
-        self.reject()
+        self.target.return_value={'expected_source_tree_sha256':'f'*64}
+        self.assertEqual(self.run_auto(),'QA_DELIVERY_OTHER_CANDIDATE')
+        self.target.return_value={'expected_source_tree_sha256':self.tree}
+        self.published.return_value=True
+        self.assertEqual(self.run_auto(),'QA_DELIVERY_ALREADY_PUBLISHED')
+        self.dispatch.assert_not_called(); self.metadata.assert_not_called()
+
+    def test_failed_delivery_cannot_authorize_dispatch(self):
+        self.event['workflow_run']['conclusion']='failure'
+        with self.assertRaisesRegex(ValueError,'QA_DELIVERY_WORKFLOW'):
+            r.delivery_event(self.event,self.env,NOW)
+        self.event['workflow_run']['actor']={'id':1,'login':'other'}
+        self.reject(); self.pointer.assert_not_called()
+
+    def test_failed_delivery_superseded_or_main_drift_does_not_dispatch(self):
+        self.event['workflow_run']['conclusion']='failure'
+        self.pointer.side_effect=[{'candidate_commit':C},{'candidate_commit':C},{'candidate_commit':'f'*40}]
+        with self.assertRaisesRegex(ValueError,'QA_DELIVERY_SUPERSEDED'): self.run_auto()
+        self.pointer.side_effect=None
+        self.snapshot.side_effect=[None,ValueError('QA_DELIVERY_MAIN_CHANGED')]
+        with self.assertRaisesRegex(ValueError,'QA_DELIVERY_MAIN_CHANGED'): self.run_auto()
+        self.dispatch.assert_not_called(); self.metadata.assert_not_called()
     def test_source_rerun(self):
         self.event['workflow_run']['run_attempt']=2
         self.reject()
