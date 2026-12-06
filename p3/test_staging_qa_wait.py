@@ -288,7 +288,7 @@ class TerminalHoldTests(unittest.TestCase):
 
 
 class CheckOnlyHoldTests(unittest.TestCase):
-    def test_check_only_reports_hold_without_approval_artifact(self):
+    def test_preflight_hold_fails_resume_but_check_only_remains_diagnostic(self):
         import contextlib, hashlib, io
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -296,7 +296,7 @@ class CheckOnlyHoldTests(unittest.TestCase):
         plan_sha=hashlib.sha256(raw).hexdigest()
         verify_plan=Mock(return_value={})
         for code,expected,resume in [('MODEL_TARGET_NOT_PROVEN','TERMINAL_HOLD_MODEL_TARGET_NOT_PROVEN',False),(None,'PENDING',False),('MODEL_TARGET_NOT_PROVEN','TERMINAL_HOLD_MODEL_TARGET_NOT_PROVEN',True)]:
-            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(code=code,resume=resume), tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp)
                 (root/'judun-staging-readback.json').write_text(json.dumps(receipt(N)))
                 (root/'plan.json').write_bytes(raw)
@@ -316,13 +316,40 @@ class CheckOnlyHoldTests(unittest.TestCase):
                     os.chdir(root)
                     out=io.StringIO()
                     with patch.dict(sys.modules,mods),patch.dict(os.environ,{'RUNNER_TEMP':tmp}),patch.object(w,'read_terminal_hold',return_value=code) as hold,contextlib.redirect_stdout(out):
-                        w.main(C,check_only=not resume,resume=resume)
+                        if resume:
+                            with self.assertRaisesRegex(ValueError, 'QA_WAIT_' + expected):
+                                w.main(C,resume=True)
+                        else:
+                            w.main(C,check_only=True)
                     self.assertEqual(out.getvalue().strip(),'QA_WAIT_PREFLIGHT_PASS_NOT_RELEASE_APPROVAL '+expected)
                     verify_plan.assert_called_with(T, raw, b'fixture', b'fixture', pin='fixture')
                     hold.assert_called_once_with(C,T,plan_sha,{**B,**PF},list_refs=w.git_hold_refs,fetch=mods['staging_deploy_request'].fetch)
                     self.assertFalse((root/'judun-staging-qa-ready.json').exists())
                     mods['staging_request_readback'].attest.assert_not_called()
                 finally:os.chdir(old)
+
+    def test_native_resume_hold_fails_without_replay_or_ready_artifact(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'judun-staging-readback.json').write_text(json.dumps(receipt()))
+            read=Mock(return_value={**B,**PN,**PF})
+            pointer=Mock(return_value=C)
+            attest=Mock(side_effect=AssertionError('unexpected attest'))
+            mods={
+                'staging_request_readback':SimpleNamespace(signed_target=lambda c:T,attest=attest),
+                'stage_oidc_client':SimpleNamespace(fetch_health=read,github_id_token=lambda:'fixture'),
+                'staging_deploy_request':SimpleNamespace(fetch=Mock(),request_commit=pointer),
+                'feature_gate_policy':SimpleNamespace(paths=lambda t:[],required=lambda *a:False)
+            }
+            code='NATIVE_DIAGNOSTIC_TERMINAL_PROVIDER'
+            with patch.dict(sys.modules,mods),patch.dict(os.environ,{'RUNNER_TEMP':tmp}),patch.object(w,'read_native_terminal_hold',return_value=code):
+                with self.assertRaisesRegex(ValueError,'QA_WAIT_TERMINAL_HOLD_'+code):
+                    w.main(C,resume=True)
+            read.assert_called_once(); self.assertEqual(pointer.call_count,2)
+            attest.assert_not_called()
+            self.assertFalse((root/'judun-staging-qa-ready.json').exists())
 
 
 class SharedPlanContractTests(unittest.TestCase):
