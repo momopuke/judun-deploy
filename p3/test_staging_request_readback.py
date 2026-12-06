@@ -17,21 +17,27 @@ class StagingReadbackTest(unittest.TestCase):
     qa = {"native_qa_status": "PASS", "native_qa_receipt_sha256": "a" * 64,
           "native_qa_file_count": 98}
 
-    def observe(self, readings, *, latest=None, elapsed=65, retry_checks=0):
+    def observe(self, readings, *, latest=None, elapsed=65, retry_checks=0, reuse_verified=False):
         # The real client returns fresh dicts including the summary on every call.
         readings = [{"native_qa": dict(self.qa), **x} if isinstance(x, dict) else x
                     for x in readings]
         with ExitStack() as stack:
             temp = Path(stack.enter_context(TemporaryDirectory()))
             stack.enter_context(patch.dict(os.environ, RUNNER_TEMP=str(temp), GITHUB_RUN_ID="123"))
-            stack.enter_context(patch.object(readback, "signed_target", return_value={"expected_managed_file_count": 98}))
+            target = {"expected_managed_file_count": 98}
+            signed = stack.enter_context(patch.object(readback, "signed_target", return_value=target))
             stack.enter_context(patch.object(readback.oidc, "verify_candidate", side_effect=readings))
             stack.enter_context(patch.object(readback.agent, "request_commit", return_value=latest or self.commit))
             stack.enter_context(patch.object(readback.time, "sleep"))
             stack.enter_context(patch.object(readback.time, "monotonic", side_effect=[0] + [0] * retry_checks + [0, elapsed]))
             path = temp / "judun-staging-readback.json"
             try:
-                readback.attest(self.commit)
+                if reuse_verified:
+                    readback._attest_verified_target(self.commit, target)
+                    signed.assert_not_called()
+                else:
+                    readback.attest(self.commit)
+                    signed.assert_called_once_with(self.commit)
             except (ValueError, OSError):
                 self.assertFalse(path.exists())
                 raise
@@ -46,6 +52,15 @@ class StagingReadbackTest(unittest.TestCase):
         self.assertEqual(result["native_qa"], self.qa)
         self.assertEqual(result["native_qa_first"], self.qa)
         self.assertEqual(result["native_qa_second"], self.qa)
+
+    def test_reused_verified_target_preserves_two_pass_and_pointer_guard(self):
+        result = self.observe([self.live, self.live], reuse_verified=True)
+        self.assertEqual(result['observed_seconds'], 65)
+        self.assertEqual(result['native_qa'], self.qa)
+        with self.assertRaisesRegex(ValueError, 'superseded'):
+            self.observe([self.live, self.live], latest='b'*40, reuse_verified=True)
+        with self.assertRaisesRegex(ValueError, 'interval'):
+            self.observe([self.live, self.live], elapsed=59, reuse_verified=True)
 
     def test_changed_native_qa_is_pending_not_health_failure(self):
         other = {**self.qa, "native_qa_receipt_sha256": "b" * 64}

@@ -198,7 +198,7 @@ class IsolatedEntryTests(unittest.TestCase):
             root=Path(d); shutil.copyfile(w.__file__, root/'staging_qa_wait.py')
             attest_code = ('raise AssertionError("unexpected attestation")' if attested is None else
                            'Path("judun-staging-readback.json").write_text('+repr(json.dumps(attested))+')')
-            (root/'staging_request_readback.py').write_text('from pathlib import Path\ndef signed_target(commit): return '+repr(T)+'\ndef attest(commit): '+attest_code+'\n')
+            (root/'staging_request_readback.py').write_text('from pathlib import Path\ndef signed_target(commit):\n    p=Path("signed-target-once")\n    assert not p.exists()\n    p.write_text(commit)\n    return '+repr(T)+'\ndef _attest_verified_target(commit, target):\n    assert Path("signed-target-once").read_text()==commit\n    assert target=='+repr(T)+'\n    '+attest_code+'\n')
             (root/'stage_oidc_client.py').write_text('def github_id_token(): return "fixture"\ndef fetch_health(path, token): return '+repr(build)+'\n')
             (root/'staging_deploy_request.py').write_text('fetch=None\ndef request_commit(get): return '+repr(pointer)+'\n')
             (root/'feature_gate_policy.py').write_text('def paths(target): return []\ndef required(target, exists): return False\n')
@@ -304,7 +304,7 @@ class CheckOnlyHoldTests(unittest.TestCase):
                 (root/'keys').mkdir()
                 (root/'keys/release_signing_public.pem').write_bytes(b'fixture')
                 mods={
-                    'staging_request_readback':SimpleNamespace(signed_target=lambda c:T,attest=Mock(side_effect=AssertionError('unexpected attest'))),
+                    'staging_request_readback':SimpleNamespace(signed_target=lambda c:T,_attest_verified_target=Mock(side_effect=AssertionError('unexpected attest'))),
                     'stage_oidc_client':SimpleNamespace(fetch_health=lambda *a:{**B,**PF},github_id_token=lambda:'fixture'),
                     'staging_deploy_request':SimpleNamespace(fetch=Mock(),request_commit=lambda f:C),
                     'feature_gate_policy':SimpleNamespace(paths=lambda t:[root/'plan.json',root/'plan.sig'],
@@ -325,7 +325,7 @@ class CheckOnlyHoldTests(unittest.TestCase):
                     verify_plan.assert_called_with(T, raw, b'fixture', b'fixture', pin='fixture')
                     hold.assert_called_once_with(C,T,plan_sha,{**B,**PF},list_refs=w.git_hold_refs,fetch=mods['staging_deploy_request'].fetch)
                     self.assertFalse((root/'judun-staging-qa-ready.json').exists())
-                    mods['staging_request_readback'].attest.assert_not_called()
+                    mods['staging_request_readback']._attest_verified_target.assert_not_called()
                 finally:os.chdir(old)
 
     def test_native_resume_hold_fails_without_replay_or_ready_artifact(self):
@@ -338,7 +338,7 @@ class CheckOnlyHoldTests(unittest.TestCase):
             pointer=Mock(return_value=C)
             attest=Mock(side_effect=AssertionError('unexpected attest'))
             mods={
-                'staging_request_readback':SimpleNamespace(signed_target=lambda c:T,attest=attest),
+                'staging_request_readback':SimpleNamespace(signed_target=lambda c:T,_attest_verified_target=attest),
                 'stage_oidc_client':SimpleNamespace(fetch_health=read,github_id_token=lambda:'fixture'),
                 'staging_deploy_request':SimpleNamespace(fetch=Mock(),request_commit=pointer),
                 'feature_gate_policy':SimpleNamespace(paths=lambda t:[],required=lambda *a:False)
