@@ -1,14 +1,14 @@
 {
   "schema": "judun-autodeploy-v1",
-  "release_id": "v1.2.204-preview-performance-r3-20261205",
-  "base_artifact_id": "JUDUN-1.2.194-PIPELINE-CANARY-20261126",
-  "target_artifact_id": "JUDUN-1.2.204-PREVIEW-PERFORMANCE-R3-20261205",
-  "target_build_instance_id": "1.2.204-PREVIEW-PERFORMANCE-R3-20261205",
-  "expected_display_version": "v1.2.204",
+  "release_id": "v1.2.205-score-first-ocr-20261206",
+  "base_artifact_id": "JUDUN-1.2.204-PREVIEW-PERFORMANCE-R3-20261205",
+  "target_artifact_id": "JUDUN-1.2.205-SCORE-FIRST-OCR-20261206",
+  "target_build_instance_id": "1.2.205-SCORE-FIRST-OCR-20261206",
+  "expected_display_version": "v1.2.205",
   "expected_managed_file_count": 98,
-  "expected_source_tree_sha256": "34962f3fdf40cdfca8379e2f34ac6e7f2dc0dfe4d94393c4d42961bfaf981625",
-  "payload_path": "releases/v1.2.204-preview-performance-r3-20261205.cms.b64",
-  "payload_sha256": "99237bdde0fe251a8a6e915991eab17b56672f401a372823458f6a86553d504f",
+  "expected_source_tree_sha256": "5a736a58972451ce7af5c99091ff9cfc26ff76c128030829169e539c73c3a8a3",
+  "payload_path": "releases/v1.2.205-score-first-ocr-20261206.cms.b64",
+  "payload_sha256": "d3440e4ff6b588b622c1304fc75a501996a05ba980d0dbbfced2e82aa9e1bcba",
   "noop": false,
-  "candidate_acceptance_sha256": "e3199df11d360e9e4850f7ebee5e61bbe561670bb5d74870f08f5c1f834cc0b8"
+  "candidate_acceptance_sha256": "b252b625f162bd446873a3c5c8f8445cb1a5e6aeba93a48a0d8061dc174d1af8"
 }
