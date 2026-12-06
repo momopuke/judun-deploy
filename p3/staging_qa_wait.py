@@ -386,7 +386,9 @@ def main(commit, *, check_only=False, resume=False):
         # The prior readback may be stale; never reuse it after a mismatching
         # fresh observation. Resume only the existing bounded read-only wait.
     def attest():
-        rb.attest(commit)
+        # Same immutable commit and pinned signature verified above in this
+        # process; never substitute a target from the earlier receipt.
+        rb._attest_verified_target(commit, target)
         return json.loads(initial_path.read_bytes())
     result, reason = wait(commit, target, plan_sha, initial,
         pointer=lambda: agent.request_commit(agent.fetch),

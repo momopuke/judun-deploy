@@ -95,7 +95,17 @@ def feature_readback(target, first, second, native):
 def attest(commit):
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("Invalid staging commit")
-    target = signed_target(commit)
+    return _attest_verified_target(commit, signed_target(commit))
+
+
+def _attest_verified_target(commit, target):
+    """Internal only: target must come from signed_target(commit) in this process.
+
+    Never accept a target from a receipt, environment variable or CLI argument.
+    Preserve fresh live reads and the final protected pointer check.
+    """
+    if not re.fullmatch(r"[a-f0-9]{40}", commit):
+        raise ValueError("Invalid staging commit")
     deadline = time.monotonic() + 480
     gateway_denials = 0
     while True:
