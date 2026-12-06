@@ -87,6 +87,47 @@ class WaitTests(unittest.TestCase):
             w.wait(C,T,P,receipt(N,F),pointer=lambda:C,read_build=read,attest=attest,
                 clock=lambda:t[0],sleep=lambda s:t.__setitem__(0,t[0]+s),max_seconds=5,interval=2,reuse_initial=False)
         self.assertEqual(read.call_count,2);attest.assert_not_called()
+    def test_ready_resume_immediate_first_read_retains_full_attestation(self):
+        t=[0]; read=Mock(return_value=B); attest=Mock(return_value=receipt(N,F))
+        delay=Mock(side_effect=lambda s:t.__setitem__(0,t[0]+s))
+        result, reason=w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=read,
+            attest=attest,clock=lambda:t[0],sleep=delay,reuse_initial=False,
+            immediate_first_read=True)
+        self.assertEqual(result,receipt(N,F))
+        self.assertEqual(reason,'FRESH_TWO_PASS_RECEIPT_READY')
+        delay.assert_not_called(); read.assert_called_once(); attest.assert_called_once()
+
+    def test_immediate_resume_pending_returns_to_regular_interval(self):
+        t=[0]; read=Mock(side_effect=[{**B,**PN,**PF},B]); attest=Mock(return_value=receipt(N,F))
+        delay=Mock(side_effect=lambda s:t.__setitem__(0,t[0]+s))
+        w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=read,attest=attest,
+            clock=lambda:t[0],sleep=delay,interval=2,reuse_initial=False,immediate_first_read=True)
+        delay.assert_called_once_with(2); self.assertEqual(read.call_count,2); attest.assert_called_once()
+
+    def test_immediate_resume_transport_failure_keeps_retry_interval(self):
+        t=[0]; read=Mock(side_effect=[URLError('temporary'),B]); attest=Mock(return_value=receipt(N,F))
+        delay=Mock(side_effect=lambda s:t.__setitem__(0,t[0]+s))
+        w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=read,attest=attest,
+            clock=lambda:t[0],sleep=delay,interval=2,reuse_initial=False,immediate_first_read=True)
+        delay.assert_called_once_with(2); attest.assert_called_once()
+
+    def test_immediate_resume_superseded_before_read(self):
+        read=Mock(); attest=Mock()
+        with self.assertRaisesRegex(ValueError,'SUPERSEDED'):
+            w.wait(C,T,P,receipt(),pointer=Mock(side_effect=[C,'f'*40]),read_build=read,
+                attest=attest,reuse_initial=False,immediate_first_read=True)
+        read.assert_not_called(); attest.assert_not_called()
+
+    def test_immediate_resume_deadline_still_prevents_late_attestation(self):
+        t=[0]; attest=Mock()
+        def read():
+            t[0]=300
+            return B
+        with self.assertRaisesRegex(TimeoutError,'TIMEOUT_HOLD'):
+            w.wait(C,T,P,receipt(),pointer=lambda:C,read_build=read,attest=attest,
+                clock=lambda:t[0],reuse_initial=False,immediate_first_read=True)
+        attest.assert_not_called()
+
     def test_timeout_no_attest(self):
         with self.assertRaisesRegex(TimeoutError,'TIMEOUT_HOLD'): self.setup_call([{**B,**PN,**PF}]*10,limit=5)
         self.attest.assert_not_called()
@@ -150,12 +191,14 @@ class WaitTests(unittest.TestCase):
         with self.assertRaises(OSError):self.setup_call([OSError('read failure')])
         self.attest.assert_not_called()
 class IsolatedEntryTests(unittest.TestCase):
-    def invoke(self, args, initial, build, pointer=C):
+    def invoke(self, args, initial, build, pointer=C, attested=None):
         # Exercise the real -I -B command with local-only fixtures. No secrets,
         # network, application requests, or release mutations are possible.
         with tempfile.TemporaryDirectory() as d:
             root=Path(d); shutil.copyfile(w.__file__, root/'staging_qa_wait.py')
-            (root/'staging_request_readback.py').write_text('def signed_target(commit): return '+repr(T)+'\ndef attest(commit): raise AssertionError("unexpected attestation")\n')
+            attest_code = ('raise AssertionError("unexpected attestation")' if attested is None else
+                           'Path("judun-staging-readback.json").write_text('+repr(json.dumps(attested))+')')
+            (root/'staging_request_readback.py').write_text('from pathlib import Path\ndef signed_target(commit): return '+repr(T)+'\ndef attest(commit): '+attest_code+'\n')
             (root/'stage_oidc_client.py').write_text('def github_id_token(): return "fixture"\ndef fetch_health(path, token): return '+repr(build)+'\n')
             (root/'staging_deploy_request.py').write_text('fetch=None\ndef request_commit(get): return '+repr(pointer)+'\n')
             (root/'feature_gate_policy.py').write_text('def paths(target): return []\ndef required(target, exists): return False\n')
@@ -175,6 +218,12 @@ class IsolatedEntryTests(unittest.TestCase):
         self.assertEqual(p.returncode,0,p.stderr)
         self.assertEqual(artifact,receipt(N))
         self.assertIn('RESUMED_MATCHING_TWO_PASS_RECEIPT',p.stdout)
+    def test_real_resume_ready_preflight_with_pending_initial_attests_without_poll_sleep(self):
+        p,artifact=self.invoke(['--resume'],receipt(),B,attested=receipt(N))
+        self.assertEqual(p.returncode,0,p.stderr)
+        self.assertEqual(artifact,receipt(N))
+        self.assertIn('FRESH_TWO_PASS_RECEIPT_READY',p.stdout)
+
     def test_check_only_stale_native_hash_is_pending(self):
         p,artifact=self.invoke(['--check-only'],receipt(N),{**B,'native_qa_receipt_sha256':'f'*64})
         self.assertEqual(p.returncode,0,p.stderr)
