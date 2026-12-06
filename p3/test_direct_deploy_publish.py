@@ -874,3 +874,112 @@ class SignedChannelPublisherTests(TestCase):
             self.assertEqual(pub.run(),0)
             self.assertTrue(submit.call_args.kwargs["submit_review"])
             self.assertEqual(output.call_args.args[0],"DIRECT_DEPLOY_REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL")
+
+    def advance_protection_fixture(self):
+        return {"id":pub.ADVANCE_RULESET,"source":pub.REPO,"target":"branch",
+            "enforcement":"active","bypass_actors":[],
+            "conditions":{"ref_name":{"include":["refs/heads/main"],"exclude":[]}},
+            "rules":[{"type":"deletion"},{"type":"non_fast_forward"},
+                {"type":"pull_request","parameters":{"allowed_merge_methods":["merge"]}},
+                {"type":"required_status_checks","parameters":{"strict_required_status_checks_policy":True,
+                    "do_not_enforce_on_create":False,"required_status_checks":[
+                    {"context":"judun/release-gate","integration_id":pub.ADVANCE_GATE_APP}]}}]}
+
+    def test_advance_requires_owner_and_original_no_bypass_protection(self):
+        rule=self.advance_protection_fixture()
+        actor={"id":pub.ADVANCE_OWNER_ID,"login":"momopuke"}
+        with mock.patch.dict(pub.os.environ,{"GITHUB_ACTIONS":"","GITHUB_EVENT_PATH":""}):
+            with mock.patch.object(pub,"github",side_effect=[actor,rule]):
+                pub.require_advance_protection("fixture")
+            for bad in ({**rule,"bypass_actors":[{}]},{**rule,"enforcement":"disabled"},
+                        {**rule,"conditions":{"ref_name":{"include":["~ALL"],"exclude":[]}}}):
+                with mock.patch.object(pub,"github",side_effect=[actor,bad]), self.assertRaisesRegex(ValueError,"ORIGINAL_PROTECTION"):
+                    pub.require_advance_protection("fixture")
+            rule["rules"][-1]["parameters"]["required_status_checks"][0]["integration_id"]=0
+            with mock.patch.object(pub,"github",side_effect=[actor,rule]), self.assertRaisesRegex(ValueError,"ORIGINAL_GATE"):
+                pub.require_advance_protection("fixture")
+            with mock.patch.object(pub,"github",return_value={"id":0,"login":"other"}), self.assertRaisesRegex(ValueError,"OWNER_REQUIRED"):
+                pub.require_advance_protection("fixture")
+        with mock.patch.dict(pub.os.environ,{"GITHUB_ACTIONS":"true"}), mock.patch.object(pub,"github") as api:
+            with self.assertRaisesRegex(ValueError,"ACTIONS_CONTEXT"):
+                pub.require_advance_protection("fixture")
+            api.assert_not_called()
+
+    def test_advance_exact_gate_and_files_only_one_merge(self):
+        head="e"*40
+        base="a"*40
+        branch="release/fixture"
+        repo={"id":pub.ADVANCE_REPO_ID}
+        request={"candidate_commit":head,"pull_request":"https://github.com/"+pub.REPO+"/pull/42"}
+        pr={"number":42,"state":"open","draft":False,"user":{"id":pub.ADVANCE_OWNER_ID},
+            "head":{"sha":head,"ref":branch,"repo":repo},"base":{"sha":base,"ref":"main","repo":repo},
+            "changed_files":1}
+        rows=[{"filename":"channel/stable.json","status":"modified","sha":"d"*40}]
+        gate={"context":"judun/release-gate","state":"success","description":"Verified signed release PR",
+            "target_url":"https://github.com/"+pub.REPO+"/actions/runs/123"}
+        run={"id":123,"workflow_id":pub.ADVANCE_GATE_WORKFLOW,"path":".github/workflows/release-pr-gate.yml",
+            "event":"pull_request_target","head_sha":head,"head_repository":repo,"repository":repo,
+            "status":"completed","conclusion":"success"}
+        calls=[]
+        now=[0]
+        def api(method,path,token,body=None):
+            calls.append((method,path,body))
+            if path=="/pulls/42":return pr
+            if path=="/pulls/42/files?per_page=100":return rows
+            if path=="/git/ref/heads/main":return {"object":{"sha":base}}
+            if path=="/commits/"+head+"/status":return {"sha":head,"repository":repo,"statuses":[gate]}
+            if path=="/actions/runs/123":return run
+            if path=="/pulls/42/merge":
+                self.assertEqual(method,"PUT")
+                self.assertEqual(body,{"sha":head,"merge_method":"merge"})
+                return {"merged":True,"sha":"f"*40}
+            self.fail(path)
+        def invoke():
+            with mock.patch.object(pub,"github",side_effect=api),mock.patch.object(pub,"require_advance_protection"):
+                return pub.advance_pr(request,{"channel/stable.json":("modified","d"*40)},branch,"fixture",
+                    review=False,before_merge=lambda base:self.assertEqual(base,"a"*40),
+                    clock=lambda:now[0],sleep=lambda sec:now.__setitem__(0,now[0]+sec))
+        self.assertEqual(invoke(),"f"*40)
+        self.assertEqual(sum(m=="PUT" for m,_,_ in calls),1)
+        for obj,key,bad,reason in (
+            (pr,"draft",True,"PR_IDENTITY"),(pr,"changed_files",2,"PR_IDENTITY"),
+            (rows[0],"sha","b"*40,"EXACT_PR_FILES"),(gate,"description","Verified non-release PR","GATE_SCOPE"),
+            (gate,"state","failure","GATE_FAILED"),(run,"workflow_id",0,"GATE_RUN_IDENTITY"),
+            (run,"conclusion","failure","GATE_RUN_FAILED"),(gate,"state","pending","GATE_WAIT_HOLD")):
+            old=obj[key];obj[key]=bad;calls.clear();now[0]=0
+            try:
+                with self.subTest(key=key,bad=bad),self.assertRaisesRegex(ValueError,reason):invoke()
+                self.assertFalse(any(m=="PUT" for m,_,_ in calls))
+            finally:obj[key]=old
+
+    def test_advance_one_invocation_review_then_formal_and_already_published_noop(self):
+        _,_,files,info=self.signed_bundle()
+        m,sig,cms=map(lambda i:files[i][1],(0,1,2))
+        pair=(files[4][1],files[5][1])
+        review={"state":"REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL","review_commit":"b"*40,
+                "pull_request":"https://github.com/"+pub.REPO+"/pull/1"}
+        formal={"candidate_commit":"c"*40,"pull_request":"https://github.com/"+pub.REPO+"/pull/2"}
+        submit=mock.Mock(side_effect=[review,formal])
+        with mock.patch.object(pub,"require_advance_protection"),mock.patch.object(pub,"advance_pr",side_effect=["d"*40,"e"*40]) as merge:
+            result=pub.advance_signed_package(submit,m,sig,cms,info,pair,self.pubkey,"fixture")
+        self.assertEqual(result["state"],"SIGNED_RELEASE_PR_MERGED_NOT_LIVE_VERIFIED")
+        self.assertEqual(submit.call_count,2)
+        self.assertEqual(merge.call_count,2)
+        self.assertTrue(merge.call_args_list[0].kwargs["review"])
+        self.assertFalse(merge.call_args_list[1].kwargs["review"])
+        self.assertEqual(set(merge.call_args_list[0].args[1]),set(policy.paths(info)[2:]))
+        self.assertEqual(set(merge.call_args_list[1].args[1]),{info["payload_path"],"channel/stable.json","channel/stable.json.sig.b64"})
+        done={"state":"SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED"}
+        with mock.patch.object(pub,"require_advance_protection"),mock.patch.object(pub,"advance_pr") as merge:
+            self.assertEqual(pub.advance_signed_package(lambda:done,m,sig,cms,info,pair,self.pubkey,"fixture"),done)
+            merge.assert_not_called()
+
+    def test_advance_review_hold_never_submits_formal(self):
+        _,_,files,info=self.signed_bundle()
+        m,sig,cms=map(lambda i:files[i][1],(0,1,2))
+        pair=(files[4][1],files[5][1])
+        submit=mock.Mock(return_value={"state":"REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL"})
+        with mock.patch.object(pub,"require_advance_protection"),mock.patch.object(pub,"advance_pr",side_effect=ValueError("DIRECT_DEPLOY_ADVANCE_GATE_FAILED_NO_RETRY")):
+            with self.assertRaisesRegex(ValueError,"GATE_FAILED"):
+                pub.advance_signed_package(submit,m,sig,cms,info,pair,self.pubkey,"fixture")
+        submit.assert_called_once()

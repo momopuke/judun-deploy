@@ -404,7 +404,8 @@ def github(method, path, token, body=None, missing_ok=False):
                "Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
-    req = Request(API + path, data=data, method=method, headers=headers)
+    url = "https://api.github.com/user" if method == "GET" and path == "/user" else API + path
+    req = Request(url, data=data, method=method, headers=headers)
     try:
         with build_opener(RejectRedirects()).open(req, timeout=30) as res:
             raw = res.read(3000001)
@@ -755,6 +756,150 @@ def verify_dual_site_oidc(target):
           json.dumps({"production": production, "staging": staging}), flush=True)
 
 
+ADVANCE_REPO_ID = 1404145305
+ADVANCE_OWNER_ID = 126347129
+ADVANCE_RULESET = 27509866
+ADVANCE_GATE_WORKFLOW = 421999342
+ADVANCE_GATE_APP = 15368
+ADVANCE_GATE_SECONDS = 120
+
+
+def require_advance_protection(token):
+    """No new authority: only the original owner outside Actions and original main rules."""
+    if os.environ.get("GITHUB_ACTIONS") or os.environ.get("GITHUB_EVENT_PATH"):
+        deny("ADVANCE_ACTIONS_CONTEXT_FORBIDDEN")
+    actor = github("GET","/user",token)
+    if actor.get("id") != ADVANCE_OWNER_ID or actor.get("login") != "momopuke":
+        deny("ADVANCE_OWNER_REQUIRED")
+    rule = github("GET",f"/rulesets/{ADVANCE_RULESET}",token)
+    if (rule.get("id") != ADVANCE_RULESET or rule.get("source") != REPO or
+            rule.get("target") != "branch" or rule.get("enforcement") != "active" or
+            rule.get("bypass_actors") != [] or
+            rule.get("conditions",{}).get("ref_name") != {"include":["refs/heads/main"],"exclude":[]}):
+        deny("ADVANCE_ORIGINAL_PROTECTION_REQUIRED")
+    rules = {x["type"]: x.get("parameters",{}) for x in rule.get("rules",[])}
+    checks = rules.get("required_status_checks",{})
+    if (not {"deletion","non_fast_forward","pull_request"} <= rules.keys() or
+            "merge" not in rules["pull_request"].get("allowed_merge_methods",[]) or
+            checks.get("strict_required_status_checks_policy") is not True or
+            checks.get("do_not_enforce_on_create") is not False or
+            {"context":"judun/release-gate","integration_id":ADVANCE_GATE_APP}
+            not in checks.get("required_status_checks",[])):
+        deny("ADVANCE_ORIGINAL_GATE_REQUIRED")
+
+
+def advance_pr(request, expected, branch, token, *, review, before_merge,
+               clock=time.monotonic, sleep=time.sleep):
+    """Wait only for the original exact protected gate. Never rerun failed work."""
+    url = request.get("pull_request","")
+    match = re.fullmatch(r"https://github\.com/"+re.escape(REPO)+r"/pull/([1-9][0-9]*)",url)
+    head = request.get("review_commit" if review else "candidate_commit")
+    if not match or not isinstance(head,str) or not re.fullmatch("[a-f0-9]{40}",head):
+        deny("ADVANCE_PR_REFERENCE")
+    number = match.group(1)
+    route = "/pulls/"+number
+    pr = github("GET",route,token)
+    base = pr.get("base",{}).get("sha")
+    if (pr.get("number") != int(number) or pr.get("state") != "open" or
+            pr.get("draft") is not False or pr.get("user",{}).get("id") != ADVANCE_OWNER_ID or
+            pr.get("head",{}).get("repo",{}).get("id") != ADVANCE_REPO_ID or
+            pr.get("base",{}).get("repo",{}).get("id") != ADVANCE_REPO_ID or
+            pr.get("head",{}).get("sha") != head or pr.get("head",{}).get("ref") != branch or
+            pr.get("base",{}).get("ref") != "main" or
+            not isinstance(base,str) or not re.fullmatch("[a-f0-9]{40}",base) or
+            pr.get("changed_files") != len(expected)):
+        deny("ADVANCE_PR_IDENTITY")
+    def unchanged():
+        if github("GET","/git/ref/heads/main",token).get("object",{}).get("sha") != base:
+            deny("ADVANCE_MAIN_CHANGED")
+    unchanged()
+    rows = github("GET",route+"/files?per_page=100",token)
+    if (not isinstance(rows,list) or len(rows)!=len(expected) or
+            {x.get("filename"):(x.get("status"),x.get("sha")) for x in rows} != expected):
+        deny("ADVANCE_EXACT_PR_FILES_REQUIRED")
+    deadline = clock()+ADVANCE_GATE_SECONDS
+    while True:
+        status = github("GET","/commits/"+head+"/status",token)
+        if status.get("sha")!=head or status.get("repository",{}).get("id")!=ADVANCE_REPO_ID:
+            deny("ADVANCE_GATE_STATUS_IDENTITY")
+        gates = [x for x in status.get("statuses",[]) if x.get("context")=="judun/release-gate"]
+        if len(gates)>1:
+            deny("ADVANCE_GATE_STATUS_AMBIGUOUS")
+        gate = gates[0] if gates else {}
+        state = gate.get("state")
+        if state in ("failure","error"):
+            deny("ADVANCE_GATE_FAILED_NO_RETRY")
+        if state=="success":
+            expected_description = "Verified non-release PR" if review else "Verified signed release PR"
+            link = re.fullmatch(r"https://github\.com/"+re.escape(REPO)+r"/actions/runs/([1-9][0-9]*)",
+                                gate.get("target_url",""))
+            if gate.get("description") != expected_description or not link:
+                deny("ADVANCE_GATE_SCOPE")
+            run = github("GET","/actions/runs/"+link.group(1),token)
+            if (run.get("id")!=int(link.group(1)) or run.get("workflow_id")!=ADVANCE_GATE_WORKFLOW or
+                    run.get("path")!=".github/workflows/release-pr-gate.yml" or
+                    run.get("event")!="pull_request_target" or run.get("head_sha")!=head or
+                    run.get("head_repository",{}).get("id")!=ADVANCE_REPO_ID or
+                    run.get("repository",{}).get("id")!=ADVANCE_REPO_ID):
+                deny("ADVANCE_GATE_RUN_IDENTITY")
+            if run.get("status")=="completed":
+                if run.get("conclusion")!="success":
+                    deny("ADVANCE_GATE_RUN_FAILED")
+                break
+        elif state not in (None,"pending"):
+            deny("ADVANCE_GATE_STATUS_UNKNOWN")
+        remaining=deadline-clock()
+        if remaining<=0:
+            deny("ADVANCE_GATE_WAIT_HOLD")
+        sleep(min(5,remaining))
+    require_advance_protection(token)
+    unchanged()
+    before_merge(base)
+    unchanged()
+    # GitHub itself enforces the active no-bypass rules and exact head SHA.
+    # A lost response is never a reason to repeat a write.
+    try:
+        merged=github("PUT",route+"/merge",token,{"sha":head,"merge_method":"merge"})
+    except (ValueError,OSError,RuntimeError):
+        deny("ADVANCE_MERGE_RESPONSE_UNKNOWN_RECONCILE")
+    commit=merged.get("sha")
+    if merged.get("merged") is not True or not isinstance(commit,str) or not re.fullmatch("[a-f0-9]{40}",commit):
+        deny("ADVANCE_MERGE_NOT_VERIFIED_RECONCILE")
+    return commit
+
+
+def advance_signed_package(submit, manifest, signature, cms, parsed, review_pair, pubkey, token):
+    """One owner invocation; keep the two protected PRs, remove the manual handoff."""
+    import feature_gate_policy as policy
+    require_advance_protection(token)
+    request=submit()
+    if request.get("state")=="SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED":
+        return request
+    def verify_stage(base):
+        verify_selected_review_candidate(parsed,pubkey,token,base)
+    if request.get("state")=="REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL":
+        review_paths=policy.paths(parsed)[2:]
+        expected={p:("added",git_blob_oid(data)) for p,data in zip(review_paths,review_pair)}
+        merged=advance_pr(request,expected,"ops/feature-review-"+parsed["expected_source_tree_sha256"],
+                          token,review=True,before_merge=verify_stage)
+        print("DIRECT_DEPLOY_REVIEW_PR_MERGED_NOT_RELEASE_APPROVAL",merged,flush=True)
+        request=submit()  # Reconcile the same immutable signed package; never repeat the old PR.
+        if request.get("state")=="SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED":
+            return request
+        if request.get("state")=="REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL":
+            deny("ADVANCE_REVIEW_NOT_REGISTERED_RECONCILE")
+    expected={parsed["payload_path"]:("added",git_blob_oid(cms)),
+              "channel/stable.json":("modified",git_blob_oid(manifest)),
+              "channel/stable.json.sig.b64":("modified",git_blob_oid(signature))}
+    branch="release/"+parsed["release_id"]+"-"+hashlib.sha256(manifest).hexdigest()[:24]
+    def verify_formal(base):
+        verify_stage(base)
+        verify_registered_bundle_review(parsed,*review_pair,pubkey,token,base)
+    merged=advance_pr(request,expected,branch,token,review=False,before_merge=verify_formal)
+    return {"state":"SIGNED_RELEASE_PR_MERGED_NOT_LIVE_VERIFIED","merged_commit":merged,
+            "pull_request":request["pull_request"]}
+
+
 def run():
     ap = argparse.ArgumentParser(description="JUDUN one-command signed channel publisher")
     for name in ("manifest", "signature", "payload"):
@@ -775,7 +920,11 @@ def run():
                            help="Read back a previously published signed channel and check the VPS")
     operation.add_argument("--check-package",action="store_true",
                            help="Offline original signed ZIP check only; not live QA or publication")
+    ap.add_argument("--advance",action="store_true",
+                    help="With --submit only: original owner waits for and merges exact protected PRs; not live acceptance")
     a = ap.parse_args()
+    if a.advance and not (a.submit and a.signed_package):
+        ap.error("--advance requires --submit with original signed ZIP")
     if a.signed_package:
         if any((a.manifest,a.signature,a.payload,a.candidate_acceptance)) or not a.package_sha:
             ap.error("Signed ZIP requires --package-sha and cannot mix separate input files")
@@ -847,8 +996,15 @@ def run():
         opts = {"bundle_review":bundle_review} if bundle_review is not None else {}
         if a.submit:
             opts["submit_review"]=True
-        request = publish_atomic(manifest, sig, cms, parsed, a.public_key, token, check, **opts)
-        if request.get("state") == "SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED":
+        def submit():
+            return publish_atomic(manifest,sig,cms,parsed,a.public_key,token,check,**opts)
+        if a.advance:
+            request=advance_signed_package(submit,manifest,sig,cms,parsed,bundle_review,a.public_key,token)
+        else:
+            request=submit()
+        if request.get("state") == "SIGNED_RELEASE_PR_MERGED_NOT_LIVE_VERIFIED":
+            print("DIRECT_DEPLOY_SIGNED_RELEASE_PR_MERGED_NOT_LIVE_VERIFIED",json.dumps(request),flush=True)
+        elif request.get("state") == "SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED":
             print("DIRECT_DEPLOY_SIGNED_CHANNEL_ALREADY_PUBLISHED_NOT_LIVE_VERIFIED", json.dumps(request), flush=True)
         elif request.get("state")=="REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL":
             print("DIRECT_DEPLOY_REVIEW_PR_OPEN_NOT_RELEASE_APPROVAL",json.dumps(request),flush=True)
