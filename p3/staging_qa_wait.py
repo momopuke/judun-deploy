@@ -372,8 +372,12 @@ def main(commit, *, check_only=False, resume=False):
                 state = 'TERMINAL_HOLD_' + code
         need(agent.request_commit(agent.fetch) == commit, 'QA_WAIT_SUPERSEDED')
         print('QA_WAIT_PREFLIGHT_PASS_NOT_RELEASE_APPROVAL', state, flush=True)
-        if check_only or state.startswith('TERMINAL_HOLD_'):
+        if check_only:
             return
+        if state.startswith('TERMINAL_HOLD_'):
+            # A real continuation must reach the existing failed-job reporter;
+            # a diagnostic-only check may report HOLD without failing the check.
+            raise ValueError('QA_WAIT_' + state)
         if state == 'EVIDENCE_READY':
             with ready_path.open('x', encoding='utf-8') as output:
                 output.write(json.dumps(initial, sort_keys=True) + '\n')
