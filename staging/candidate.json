@@ -1,0 +1,13 @@
+{
+  "schema": "judun.staging-deploy.v1",
+  "base_snapshot": "JUDUN-1.2.205-SCORE-FIRST-OCR-20261206-5a736a58972451ce7af5c99091ff9cfc26ff76c128030829169e539c73c3a8a3",
+  "target": {
+    "version": "1.2.206",
+    "artifact_id": "JUDUN-1.2.206-CUSTOMER-WEB-R4-20261206",
+    "build_instance_id": "1.2.206-CUSTOMER-WEB-R4-20261206",
+    "source_tree_sha256": "8bcd3d264c16f01d51369a88243d52659a8098355e2699b6a2485088d6d0b95e",
+    "file_count": 98
+  },
+  "cms_sha256": "343be6ee31cad0dd071b45cd945d10d016474c8e17d88ee19fdf29fd3585c2bb",
+  "zip_sha256": "62a63484c98addcbe50ed55b670710015193b5538d04131afaac9e4010af83aa"
+}
