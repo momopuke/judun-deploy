@@ -710,6 +710,63 @@ class SignedChannelPublisherTests(TestCase):
             git.assert_not_called()
             live.assert_not_called()
 
+    def test_connector_export_round_trip_only_five_verified_git_streams(self):
+        path,digest,files,info=self.signed_bundle()
+        with tempfile.TemporaryDirectory() as directory:
+            output=Path(directory)/"handoff.txt"
+            args=["publisher","--signed-package",str(path),"--package-sha",digest,
+                  "--check-package","--connector-export",str(output),"--public-key",str(self.pubkey),
+                  "--expected-base-artifact",info["base_artifact_id"],
+                  "--expected-source-tree-sha256","a"*64]
+            with mock.patch("sys.argv",args), mock.patch.object(pub,"RELEASE_KEY_SHA256",sha256(self.pubkey.read_bytes()).hexdigest()), mock.patch.object(pub,"github") as git, mock.patch.object(pub,"live_get") as live:
+                self.assertEqual(pub.run(),0)
+                git.assert_not_called()
+                live.assert_not_called()
+                original=output.read_bytes()
+                self.assertEqual(pub.run(),2)  # no overwrite on repeat
+                self.assertEqual(output.read_bytes(),original)
+            lines=original.decode("ascii").splitlines()
+            header=json.loads(lines[0])
+            self.assertEqual(header["schema"],"judun-connector-export-v1")
+            self.assertEqual(header["package_sha256"],digest)
+            self.assertEqual(header["chunk_count"],len(lines)-1)
+            review_paths=policy.paths(info)[2:]
+            expected=dict(zip(review_paths,(files[4][1],files[5][1])))
+            expected.update(dict(files[:3]))
+            self.assertEqual({row["path"] for row in header["files"]},set(expected))
+            for row in header["files"]:
+                start,count=row["start"],row["count"]
+                pieces=[]
+                for i in range(start,start+count):
+                    prefix=f"JUDUN_CHUNK_{i:05d}:"
+                    self.assertTrue(lines[i+1].startswith(prefix))
+                    pieces.append(lines[i+1][len(prefix):])
+                    self.assertLessEqual(len(pieces[-1]),pub.CONNECTOR_EXPORT_CHUNK)
+                data=base64.b64decode("".join(pieces),validate=True)
+                self.assertEqual(data,expected[row["path"]])
+                self.assertEqual(row["bytes"],len(data))
+                self.assertEqual(row["sha256"],sha256(data).hexdigest())
+                self.assertEqual(row["git_blob"],pub.git_blob_oid(data))
+            self.assertNotIn("candidate_acceptance.json",original.decode("ascii"))
+
+    def test_connector_export_refuses_oversize_and_bad_signed_package(self):
+        path,digest,files,info=self.signed_bundle()
+        with tempfile.TemporaryDirectory() as directory:
+            output=Path(directory)/"handoff.txt"
+            with mock.patch.object(pub,"CONNECTOR_EXPORT_MAX_BYTES",1):
+                with self.assertRaisesRegex(ValueError,"CONNECTOR_EXPORT_TOO_LARGE"):
+                    pub.export_connector_package(output,digest,files[0][1],files[1][1],
+                        files[2][1],info,files[4][1],files[5][1])
+            self.assertFalse(output.exists())
+            args=["publisher","--signed-package",str(path),"--package-sha","f"*64,
+                  "--check-package","--connector-export",str(output),"--public-key",str(self.pubkey),
+                  "--expected-base-artifact",info["base_artifact_id"],
+                  "--expected-source-tree-sha256","a"*64]
+            with mock.patch("sys.argv",args), mock.patch.object(pub,"RELEASE_KEY_SHA256",sha256(self.pubkey.read_bytes()).hexdigest()),mock.patch.object(pub,"github") as git:
+                self.assertEqual(pub.run(),2)
+                git.assert_not_called()
+            self.assertFalse(output.exists())
+
     def test_signed_bundle_publish_requires_exact_registered_review_before_writes(self):
         path,digest,files,info=self.signed_bundle()
         manifest,sig,cms=map(lambda i:files[i][1],(0,1,2))
