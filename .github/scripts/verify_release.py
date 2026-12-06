@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -54,13 +55,18 @@ def run():
     if (args.full_smoke or args.basic_smoke) and args.mode != "live":
         parser.error("smoke requires live mode")
     try:
+        started = time.monotonic()
         target = verify_package()
         if args.mode == "package":
             return 0
         if args.mode == "dual":
             verify_dual_site(target, os.environ.get("JUDUN_STAGE_AUTH_TOKEN"))
         else:
-            verified = verify_target_live(target)
+            print("SIGNED_PACKAGE_TIMING", json.dumps({
+                "elapsed_ms": round((time.monotonic() - started) * 1000)
+            }, sort_keys=True), flush=True)
+            verified = verify_target_live(target, timing=lambda item: print(
+                "LIVE_VERIFY_TIMING", json.dumps(item, sort_keys=True), flush=True))
             print("LIVE_DEEP_VERIFY_PASS", json.dumps(verified), flush=True)
             # The verifier already checked both build reads, including manifest_status.
             identity = {key: verified[key] for key in

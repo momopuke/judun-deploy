@@ -718,38 +718,85 @@ def check_target_build(build, target, tree, payment_mode):
         deny("LIVE_PAYMENT_MODE_MISMATCH")
 
 
+def live_timing_reason(reason):
+    """Never emit arbitrary response bodies, exception details or credentials."""
+    if re.fullmatch(r"DIRECT_DEPLOY_LIVE_HTTP_[1-5][0-9]{2}", reason):
+        return reason
+    allowed = {
+        "DIRECT_DEPLOY_LIVE_TARGET_BUILD_MISMATCH", "DIRECT_DEPLOY_LIVE_PAYMENT_MODE_MISMATCH",
+        "DIRECT_DEPLOY_LIVE_BASE_ARTIFACT_MISMATCH", "DIRECT_DEPLOY_LIVE_BUILD_DEEP_RELEASE_DRIFT",
+        "DIRECT_DEPLOY_LIVE_BUILD_INSTANCE_DRIFT", "DIRECT_DEPLOY_LIVE_DEEP_SHA_NOT_VERIFIED",
+        "DIRECT_DEPLOY_LIVE_SIGNED_FILE_COUNT_MISMATCH", "DIRECT_DEPLOY_LIVE_READINESS_MISMATCH",
+        "DIRECT_DEPLOY_LIVE_UNEXPECTED_RESPONSE", "DIRECT_DEPLOY_LIVE_RESPONSE_UNAVAILABLE",
+        "DIRECT_DEPLOY_LIVE_RESPONSE_SHAPE",
+    }
+    return reason if reason in allowed else "UNCLASSIFIED"
+
+
 def verify_target_live(target, *, getter=None, payment_mode="ecpay_live",
-                       attempts=36, interval=10, timeout=420):
-    """Verify the expected release against one site's health endpoints."""
+                       attempts=36, interval=10, timeout=420, timing=None):
+    """Verify the expected release; optional timing observes the same existing GETs."""
     count, tree = expected_target_integrity(target)
     get = live_get if getter is None else getter
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     reason = "NOT_CHECKED"
     for attempt in range(attempts):
+        begin = time.monotonic() if timing is not None else None
+        phases = {}
+        phase = "build"
+        def observe(name, path, validate):
+            nonlocal phase
+            phase = name
+            before = time.monotonic() if timing is not None else None
+            try:
+                value = get(path)
+                validate(value)
+                return value
+            finally:
+                if timing is not None:
+                    phases[name] = round((time.monotonic() - before) * 1000)
+        def emit(result, retry_seconds=0):
+            if timing is not None:
+                now = time.monotonic()
+                timing({"attempt":attempt+1,"result":result,"last_phase":phase,
+                        "phase_ms":phases.copy(),"attempt_ms":round((now-begin)*1000),
+                        "elapsed_ms":round((now-started)*1000),
+                        "retry_delay_ms":round(retry_seconds*1000),
+                        "reason":live_timing_reason(reason) if result!="PASS" else "NONE"})
         try:
-            build = get("/health/build")
-            check_target_build(build, target, tree, payment_mode)
-            deep = get("/health/artifact?deep=true")
-            check_live(build, deep, target["target_artifact_id"], tree)
-            if deep["files_verified"] != count:
-                deny("LIVE_SIGNED_FILE_COUNT_MISMATCH")
-            ready = get("/health/ready")
-            if ready.get("status") != "ready" or ready.get("version") != build["version"]:
-                deny("LIVE_READINESS_MISMATCH")
-            check_target_build(get("/health/build"), target, tree, payment_mode)
+            build = observe("build", "/health/build",
+                            lambda value: check_target_build(value, target, tree, payment_mode))
+            def validate_deep(value):
+                check_live(build, value, target["target_artifact_id"], tree)
+                if value["files_verified"] != count:
+                    deny("LIVE_SIGNED_FILE_COUNT_MISMATCH")
+            observe("deep", "/health/artifact?deep=true", validate_deep)
+            def validate_ready(value):
+                if value.get("status") != "ready" or value.get("version") != build["version"]:
+                    deny("LIVE_READINESS_MISMATCH")
+            observe("ready", "/health/ready", validate_ready)
+            observe("build_reconfirm", "/health/build",
+                    lambda value: check_target_build(value, target, tree, payment_mode))
+        except ValueError as exc:
+            reason = str(exc)
+            if reason in {"DIRECT_DEPLOY_LIVE_HTTP_401", "DIRECT_DEPLOY_LIVE_HTTP_403"}:
+                emit("HOLD")
+                break
+        else:
+            emit("PASS")
             return {"artifact_id": target["target_artifact_id"],
                     "build_instance_id": target["target_build_instance_id"],
                     "version": target["expected_display_version"],
                     "source_tree_sha256": tree, "managed_files": count,
                     "payment_mode": payment_mode}
-        except ValueError as exc:
-            reason = str(exc)
-            if reason in {"DIRECT_DEPLOY_LIVE_HTTP_401", "DIRECT_DEPLOY_LIVE_HTTP_403"}:
-                break
         remaining = deadline - time.monotonic()
         if attempt + 1 == attempts or remaining <= 0:
+            emit("HOLD")
             break
-        time.sleep(min(interval, remaining))
+        delay = min(interval, remaining)
+        emit("RETRY", delay)
+        time.sleep(delay)
     deny("PUBLISHED_BUT_VPS_DEPLOYMENT_NOT_VERIFIED: " + reason)
 
 
