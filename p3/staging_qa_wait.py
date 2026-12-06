@@ -260,7 +260,8 @@ def git_hold_refs(prefix):
 
 
 def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, clock=time.monotonic, sleep=time.sleep,
-         max_seconds=MAX_SECONDS, interval=POLL_SECONDS, read_hold=None, reuse_initial=True):
+         max_seconds=MAX_SECONDS, interval=POLL_SECONDS, read_hold=None, reuse_initial=True,
+         immediate_first_read=False):
     need(type(max_seconds) is int and 0 < max_seconds <= MAX_SECONDS and
          type(interval) is int and 1 <= interval <= POLL_SECONDS, 'QA_WAIT_BOUNDS')
     deadline = clock() + max_seconds
@@ -276,11 +277,17 @@ def wait(commit, target, plan_sha, initial, *, pointer, read_build, attest, cloc
     if initial_ready and reuse_initial:
         return initial, 'INITIAL_RECEIPT_ALREADY_READY'
     transient = 0
+    # A freshly READY resume preflight is a wakeup hint, not evidence.
+    # Re-read identity and complete attestation immediately; all later polls
+    # retain the original interval and deadline, including transient failures.
+    immediate = immediate_first_read
     while True:
         remaining = deadline - clock()
         if remaining <= 0:
             raise TimeoutError('QA_WAIT_RECEIPT_TIMEOUT_HOLD')
-        sleep(min(interval, remaining))
+        if not immediate:
+            sleep(min(interval, remaining))
+        immediate = False
         if clock() >= deadline:
             raise TimeoutError('QA_WAIT_RECEIPT_TIMEOUT_HOLD')
         try:
@@ -382,7 +389,8 @@ def main(commit, *, check_only=False, resume=False):
         read_build=lambda: oidc.fetch_health('/health/build', oidc.github_id_token()),
         attest=attest,
         read_hold=lambda live: read_any_hold(commit,target,plan_sha,live,list_refs=git_hold_refs,fetch=agent.fetch,functional=functional),
-        reuse_initial=not resume)
+        reuse_initial=not resume,
+        immediate_first_read=resume and live_ready)
     with ready_path.open('x', encoding='utf-8') as output:
         output.write(json.dumps(result, sort_keys=True) + '\n')
     print('QA_WAIT_RECEIPT_READY_NOT_RELEASE_APPROVAL', reason, flush=True)
