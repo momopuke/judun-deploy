@@ -7,6 +7,7 @@ import re
 import subprocess
 import hashlib
 import time
+from urllib.error import HTTPError
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 
 REPO = 'momopuke/judun-deploy'
@@ -62,6 +63,32 @@ def candidate(event, env, now):
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def bounded_read_retry(request, *, sleep=time.sleep):
+    """One shared transient GET retry per relay; never retry a dispatch POST."""
+    used = False
+
+    def call(path, body=None):
+        nonlocal used
+        if body is not None:
+            return request(path, body)
+        try:
+            return request(path)
+        except HTTPError as error:
+            if (used or error.geturl() != BASE + path or
+                    error.code not in (429, 502, 503, 504)):
+                raise
+            delay = error.headers.get("Retry-After") if error.headers else None
+            if delay is not None and (not re.fullmatch(r"[0-9]", delay) or int(delay) > 3):
+                raise
+            used = True
+            error.close()
+            print("QA_RELAY_TRANSIENT_GET_RETRY", error.code, flush=True)
+            sleep(max(2, int(delay or 0)))
+            return request(path)
+
+    return call
 
 
 def relay(event, env, now, *, pointer, active, dispatch):
@@ -250,6 +277,8 @@ def main():
             raw = response.read(1048577)
             need(response.status == 200 and 0 < len(raw) <= 1048576, 'QA_RELAY_RESPONSE')
             return json.loads(raw, object_pairs_hook=unique)
+
+    request = bounded_read_retry(request)
 
     def pointer():
         import base64

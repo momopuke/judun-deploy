@@ -1,10 +1,72 @@
 import datetime as dt
 import unittest
 from unittest.mock import Mock
+from urllib.error import HTTPError
 import staging_qa_resume_request as r
 
 C = 'a'*40
 NOW = dt.datetime(2026, 12, 5, 17, 0, tzinfo=dt.timezone.utc)
+
+
+class ReadRetryTests(unittest.TestCase):
+    PATH = '/git/ref/heads/main'
+
+    def error(self, code=503, headers=None, path=None):
+        return HTTPError(r.BASE + self.PATH if path is None else path,
+                         code, 'fixture', headers or {}, None)
+
+    def test_transient_get_recovers_once_with_bounded_delay(self):
+        for code in (429, 502, 503, 504):
+            with self.subTest(code=code):
+                request=Mock(side_effect=[self.error(code, {'Retry-After':'3'}), {'ok':True}])
+                sleep=Mock()
+                call=r.bounded_read_retry(request,sleep=sleep)
+                self.assertEqual(call(self.PATH),{'ok':True})
+                self.assertEqual(request.call_count,2)
+                sleep.assert_called_once_with(3)
+
+    def test_shared_retry_budget_across_get_paths(self):
+        next_path='/actions/runs?branch=main&status=queued&per_page=100'
+        request=Mock(side_effect=[self.error(), {}, self.error(path=r.BASE+next_path)])
+        sleep=Mock(); call=r.bounded_read_retry(request,sleep=sleep)
+        self.assertEqual(call(self.PATH),{})
+        with self.assertRaises(HTTPError): call(next_path)
+        self.assertEqual(request.call_count,3)
+        sleep.assert_called_once_with(2)
+
+    def test_second_transient_failure_is_not_retried(self):
+        request=Mock(side_effect=[self.error(),self.error()])
+        sleep=Mock()
+        with self.assertRaises(HTTPError):
+            r.bounded_read_retry(request,sleep=sleep)(self.PATH)
+        self.assertEqual(request.call_count,2)
+        sleep.assert_called_once_with(2)
+
+    def test_auth_wrong_origin_or_unbounded_retry_after_not_retried(self):
+        for error in (self.error(401), self.error(403), self.error(404),
+                      self.error(path='https://example.invalid'),
+                      self.error(headers={'Retry-After':'30'}),
+                      self.error(headers={'Retry-After':'invalid'})):
+            with self.subTest(error=error):
+                request=Mock(side_effect=error); sleep=Mock()
+                with self.assertRaises(HTTPError):
+                    r.bounded_read_retry(request,sleep=sleep)(self.PATH)
+                request.assert_called_once_with(self.PATH); sleep.assert_not_called()
+
+    def test_dispatch_post_never_retried_even_on_transient_status(self):
+        path=r.WORKFLOW+'/dispatches'
+        body={'ref':'main','inputs':{'qa_candidate_commit':C}}
+        request=Mock(side_effect=self.error(path=r.BASE+path)); sleep=Mock()
+        with self.assertRaises(HTTPError):
+            r.bounded_read_retry(request,sleep=sleep)(path,body)
+        request.assert_called_once_with(path,body); sleep.assert_not_called()
+
+    def test_normal_get_and_post_no_extra_calls(self):
+        request=Mock(side_effect=[{'ok':True},None]); sleep=Mock()
+        call=r.bounded_read_retry(request,sleep=sleep)
+        self.assertEqual(call(self.PATH),{'ok':True})
+        self.assertIsNone(call(r.WORKFLOW+'/dispatches',{}))
+        self.assertEqual(request.call_count,2); sleep.assert_not_called()
 
 
 class RelayTests(unittest.TestCase):
