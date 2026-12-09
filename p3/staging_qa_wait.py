@@ -196,8 +196,15 @@ def native_terminal_hold(raw, ref, commit, tree):
         return None
     if not (d.get('tree') == tree and d.get('candidate_commit') == commit
             and d.get('status') == 'HOLD' and type(d.get('phase')) is str
-            and d['phase'] in NATIVE_PHASES and type(d.get('code')) is str
-            and d['code'] in NATIVE_TERMINAL_CODES):
+            and d['phase'] in NATIVE_PHASES and type(d.get('code')) is str):
+        return None
+    # The original recovery worker records this exact stopped confirmed-phase
+    # attempt as a v1 HOLD, not a cause or a successful native QA receipt.
+    # Recognize only its exact legacy shape; a later native PASS still wins.
+    if d['code'] == 'ORIGINAL_EXIT_2':
+        return d['code'] if (d.get('schema') == 'judun.qa-recovery-diagnostic.v1'
+                             and set(d) == base and d['phase'] == 'confirmed') else None
+    if d['code'] not in NATIVE_TERMINAL_CODES:
         return None
     if d.get('schema') == 'judun.qa-recovery-diagnostic.v1' and set(d) == base:
         return d['code']
