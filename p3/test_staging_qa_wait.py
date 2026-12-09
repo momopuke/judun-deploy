@@ -445,6 +445,37 @@ class NativeTerminalHoldTests(unittest.TestCase):
         d=json.loads(self.fixture()[0]);del d['detail'];d['schema']='judun.qa-recovery-diagnostic.v1';d['code']='TERMINAL_PROVIDER'
         raw=json.dumps(d).encode();ref='refs/heads/judun-qa-diagnostics/'+d['tree']+'-'+hashlib.sha256(raw).hexdigest()
         self.assertEqual(self.check(raw,ref),'TERMINAL_PROVIDER')
+    def legacy_exit_fixture(self, **changes):
+        import hashlib
+        d=json.loads(self.fixture()[0]);del d['detail']
+        d.update(schema='judun.qa-recovery-diagnostic.v1',code='ORIGINAL_EXIT_2')
+        d.update(changes)
+        raw=(json.dumps(d,sort_keys=True,separators=(',',':'))+'\n').encode()
+        ref='refs/heads/judun-qa-diagnostics/'+d['tree']+'-'+hashlib.sha256(raw).hexdigest()
+        return raw,ref
+    def test_original_confirmed_exit2_is_negative_only_hold(self):
+        raw,ref=self.legacy_exit_fixture()
+        self.assertEqual(self.check(raw,ref),'ORIGINAL_EXIT_2')
+        refs=Mock(return_value='1'*40+' '+ref);fetch=Mock(return_value=raw)
+        self.assertEqual(w.read_any_hold(C,T,P,{**B,**PN,**PF},list_refs=refs,fetch=fetch),
+                         'NATIVE_DIAGNOSTIC_ORIGINAL_EXIT_2')
+        self.assertIsNone(w.read_native_terminal_hold(C,T,B,list_refs=refs,fetch=fetch))
+        refs.assert_called_once()
+    def test_original_exit2_rejects_nonexact_scope(self):
+        for changes in ({'phase':'free_done'},{'schema':'judun.qa-recovery-diagnostic.v2'},
+                        {'code':'ORIGINAL_EXIT_3'},{'status':'READY'},
+                        {'candidate_commit':'f'*40},{'tree':'f'*64},
+                        {'release_approval':True},{'detail':{'app_line':1,'done':1,'total':1}}):
+            with self.subTest(changes=changes):self.assertIsNone(self.check(*self.legacy_exit_fixture(**changes)))
+        raw,ref=self.legacy_exit_fixture()
+        self.assertIsNone(self.check(raw+b' ',ref))
+    def test_original_exit2_wait_holds_without_replay(self):
+        t=[0];raw,ref=self.legacy_exit_fixture();attest=Mock();pointer=Mock(return_value=C)
+        with self.assertRaisesRegex(ValueError,'QA_WAIT_TERMINAL_HOLD_NATIVE_DIAGNOSTIC_ORIGINAL_EXIT_2'):
+            w.wait(C,T,P,receipt(),pointer=pointer,read_build=lambda:{**B,**PN,**PF},attest=attest,
+                   read_hold=lambda live:w.read_any_hold(C,T,P,live,list_refs=lambda p:'1'*40+' '+ref,fetch=lambda *args:raw),
+                   clock=lambda:t[0],sleep=lambda s:t.__setitem__(0,t[0]+s),max_seconds=10,interval=2)
+        self.assertEqual(t[0],2);attest.assert_not_called();self.assertEqual(pointer.call_count,3)
     def test_reject_nonterminal_and_unbound(self):
         for changes in ({'status':'WAIT'},{'status':'READY'},{'code':'SAME_CASE_READY'},{'code':'LOCK_BUSY'},
                         {'code':'ORIGINAL_NOT_ATTEMPTED'},{'candidate_commit':'f'*40},{'tree':'f'*64},
