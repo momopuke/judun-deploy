@@ -855,6 +855,27 @@ class SignedChannelPublisherTests(TestCase):
             with self.assertRaisesRegex(ValueError,"REGISTERED_REVIEW_MISMATCH"):
                 pub.verify_registered_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40)
 
+    def test_deferred_visual_review_registration_requires_functional_plan(self):
+        _,_,files,info=self.signed_bundle()
+        doc=json.loads(files[4][1])
+        doc.update(schema=evidence.DEFERRED_VISUAL_SCHEMA,plan_sha256=sha256(b"plan").hexdigest(),
+                   review_checks={k:"e"*64 for k in evidence.FUNCTIONAL_REVIEW_CHECKS})
+        doc["review_checks"]["pdf_visual"]=evidence.DEFERRED_VISUAL
+        review=json.dumps(doc).encode()
+        # This method checks registration/plan binding; signed-document
+        # validation is independently exercised by test_feature_gate_policy.
+        rs=files[5][1]
+        p,ps,r,rs_path=policy.paths(info)
+        mapping={r:review,rs_path:rs,p:b"plan",ps:b"sig"}
+        def get(method,path,token,body=None,missing_ok=False):
+            self.assertEqual(method,"GET")
+            return {"content":base64.b64encode(mapping[path.removeprefix("/contents/").split("?")[0]]).decode()}
+        with mock.patch.object(pub,"github",side_effect=get), mock.patch.object(policy,"verify_plan",return_value={"model_policy":policy.FUNCTIONAL_POLICY}):
+            self.assertTrue(pub.verify_registered_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40))
+        with mock.patch.object(pub,"github",side_effect=get), mock.patch.object(policy,"verify_plan",return_value={}):
+            with self.assertRaisesRegex(ValueError,"REVIEW_PLAN_MISMATCH"):
+                pub.verify_registered_bundle_review(info,review,rs,self.pubkey,"fixture","a"*40)
+
     def test_submit_missing_review_only_registers_pair_and_never_publishes(self):
         _,_,files,info=self.signed_bundle()
         m,sig,cms=map(lambda i:files[i][1],(0,1,2))

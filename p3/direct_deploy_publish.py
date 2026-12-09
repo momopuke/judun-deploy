@@ -188,7 +188,7 @@ def verify_registered_bundle_review(parsed, review, review_sig, pubkey, token, h
     scope=policy.verify_plan(parsed,plan,read(ps,1024),load(pubkey,4096),pin=RELEASE_KEY_SHA256)
     doc=evidence.json_strict(review)
     if (doc["plan_sha256"]!=hashlib.sha256(plan).hexdigest() or
-        (doc["schema"]=="judun.feature-release-review.v2") !=
+        evidence.review_schema_functional(doc["schema"]) !=
         (scope.get("model_policy")==policy.FUNCTIONAL_POLICY)):
         deny("SIGNED_PACKAGE_REVIEW_PLAN_MISMATCH")
     return not missing

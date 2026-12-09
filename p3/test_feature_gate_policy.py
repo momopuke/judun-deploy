@@ -84,4 +84,41 @@ class Gate(unittest.TestCase):
   for b in self.att['feature_qa_builds']:b['feature_plan_sha256']=old
   self.assertRaises(ValueError,self.verify)
 
+ def deferred_visual(self):
+  self.functional()
+  self.review.update(schema=f.DEFERRED_VISUAL_SCHEMA)
+  self.review['review_checks']['pdf_visual']=f.DEFERRED_VISUAL
+  self.files.update(zip(self.paths[2:],self.sign(self.review)))
+ def test_deferred_visual_signed_functional_passes(self):
+  self.deferred_visual();self.assertEqual(self.verify(),'a'*64)
+ def test_deferred_visual_requires_explicit_new_schema(self):
+  self.deferred_visual();self.review['schema']='judun.feature-release-review.v2'
+  self.files.update(zip(self.paths[2:],self.sign(self.review)))
+  self.assertRaises(ValueError,self.verify)
+ def test_deferred_visual_never_waives_native(self):
+  self.deferred_visual();self.att['native_qa']['native_qa_status']='PENDING'
+  self.assertRaises(ValueError,self.verify)
+ def test_deferred_visual_other_checks_required(self):
+  for name in f.FUNCTIONAL_REVIEW_CHECKS-{'pdf_visual'}:
+   with self.subTest(name=name):
+    self.deferred_visual();del self.review['review_checks'][name]
+    self.files.update(zip(self.paths[2:],self.sign(self.review)))
+    self.assertRaises(ValueError,self.verify)
+ def test_deferred_visual_does_not_accept_failure_or_arbitrary_marker(self):
+  for value in ('FAIL','PENDING','NOT_RUN','PASS','e'*64,None):
+   with self.subTest(value=value):
+    self.deferred_visual();self.review['review_checks']['pdf_visual']=value
+    self.files.update(zip(self.paths[2:],self.sign(self.review)))
+    self.assertRaises(ValueError,self.verify)
+ def test_deferred_visual_rejects_tamper_and_live_drift(self):
+  self.deferred_visual();self.files[self.paths[2]]+=b' '
+  self.assertRaises(ValueError,self.verify)
+  self.deferred_visual();self.att['feature_qa_builds'][1]['feature_receipt_sha256']='f'*64
+  self.assertRaises(ValueError,self.verify)
+ def test_deferred_visual_rejects_nonfunctional_plan(self):
+  self.review.update(schema=f.DEFERRED_VISUAL_SCHEMA,review_checks={k:'e'*64 for k in f.FUNCTIONAL_REVIEW_CHECKS})
+  self.review['review_checks']['pdf_visual']=f.DEFERRED_VISUAL
+  self.files.update(zip(self.paths[2:],self.sign(self.review)))
+  self.assertRaises(ValueError,self.verify)
+
 if __name__=='__main__':unittest.main(verbosity=2)

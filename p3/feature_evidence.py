@@ -9,6 +9,12 @@ RECIPIENT_PIN='f328e4787ba44d6c8a38cfec942f0b5b8f3d8f22312fbb22cbb6ea4a5597f27d'
 CHECKS={'vendor_markup','native_model_trace','preview_110'}
 REVIEW_CHECKS={'live_browser','fresh_core_api','paid_api','preview_budget','performance_comparison','fallback','rollback','pdf_visual'}
 FUNCTIONAL_REVIEW_CHECKS=(REVIEW_CHECKS-{'paid_api'})|{'paid_entitlement'}
+DEFERRED_VISUAL_SCHEMA='judun.feature-release-review.v3'
+DEFERRED_VISUAL='DEFERRED_OWNER_USE_NO_KNOWN_BLOCKER'
+
+def review_schema_functional(schema):
+    need(schema in ('judun.feature-release-review.v1','judun.feature-release-review.v2',DEFERRED_VISUAL_SCHEMA),'REVIEW_STATUS')
+    return schema!='judun.feature-release-review.v1'
 MAX=262144
 
 def need(ok,code):
@@ -99,11 +105,20 @@ def verify_review_document(raw,sig,pub,expected_identity,acceptance_sha,pin=ORIG
         p=subprocess.run(['openssl','pkeyutl','-verify','-pubin','-inkey',str(d/'pub'),'-rawin','-in',str(d/'review'),'-sigfile',str(d/'sig')],capture_output=True,timeout=10)
         need(p.returncode==0,'REVIEW_SIGNATURE')
     x=json_strict(raw);need(type(x) is dict and set(x)=={'schema','identity','native_receipt_sha256','feature_receipt_sha256','plan_sha256','candidate_acceptance_sha256','review_checks','status'},'REVIEW_FIELDS')
-    need(x['schema'] in ('judun.feature-release-review.v1','judun.feature-release-review.v2') and x['status']=='PASS','REVIEW_STATUS')
-    document_functional=x['schema']=='judun.feature-release-review.v2'
+    need(x['status']=='PASS','REVIEW_STATUS')
+    document_functional=review_schema_functional(x['schema'])
     need(functional is None or functional==document_functional,'REVIEW_STATUS')
     need(identity(x['identity'])==expected_identity and all(hash_ok(x[k]) for k in ('native_receipt_sha256','feature_receipt_sha256','plan_sha256')) and hash_ok(acceptance_sha) and x['candidate_acceptance_sha256']==acceptance_sha,'REVIEW_BINDING')
-    need(type(x['review_checks']) is dict and set(x['review_checks'])==(FUNCTIONAL_REVIEW_CHECKS if document_functional else REVIEW_CHECKS) and all(hash_ok(v) for v in x['review_checks'].values()),'REVIEW_EVIDENCE_REQUIRED')
+    checks=x['review_checks']
+    need(type(checks) is dict and set(checks)==(FUNCTIONAL_REVIEW_CHECKS if document_functional else REVIEW_CHECKS),'REVIEW_EVIDENCE_REQUIRED')
+    # Only the separately signed V3 review may explicitly defer subjective
+    # PDF appearance. PDF generation/data, every other review check, native
+    # QA, live identity and the signed feature plan remain required. No
+    # historical V1/V2 document changes meaning or gains a waiver.
+    if x['schema']==DEFERRED_VISUAL_SCHEMA:
+        need(checks['pdf_visual']==DEFERRED_VISUAL and all(hash_ok(v) for k,v in checks.items() if k!='pdf_visual'),'REVIEW_EVIDENCE_REQUIRED')
+    else:
+        need(all(hash_ok(v) for v in checks.values()),'REVIEW_EVIDENCE_REQUIRED')
     return x
 
 
