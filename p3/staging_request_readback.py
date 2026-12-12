@@ -111,6 +111,14 @@ def _attest_verified_target(commit, target):
     while True:
         try:
             first = oidc.verify_candidate(target, include_native_qa=True, include_feature_qa=True)
+            if agent.request_commit(agent.fetch) != commit:
+                raise ValueError("The staging request was superseded")
+            print("STAGE_PREVIEW_READY_NOT_RELEASE_APPROVAL", json.dumps({
+                "candidate_commit": commit, "artifact_id": first["artifact_id"],
+                "build_instance_id": first["build_instance_id"],
+                "source_tree_sha256": first["source_tree_sha256"],
+                "managed_files": first["managed_files"], "payment_mode": first["payment_mode"],
+            }, sort_keys=True), flush=True)
             break
         except oidc.Denied:
             raise
