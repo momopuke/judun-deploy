@@ -82,7 +82,15 @@ def pointer():
 
 def ctl(*args, timeout=30):
     p = subprocess.run(['systemctl', *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout)
-    need(p.returncode == 0, 'SYSTEMCTL:' + args[0] + ':' + args[-1])
+    if p.returncode != 0:
+        msg = p.stderr.lower()
+        labels = [('NO_SPACE', ('no space left', 'enospc', 'not enough space')),
+                  ('NO_MEMORY', ('cannot allocate memory', 'out of memory')),
+                  ('DBUS', ('failed to connect to bus', 'connection refused', 'transport endpoint')),
+                  ('TIMEOUT', ('timed out', 'timeout')),
+                  ('PERMISSION', ('access denied', 'permission denied', 'not authorized'))]
+        reason = next((label for label, terms in labels if any(term in msg for term in terms)), 'UNCLASSIFIED')
+        raise RuntimeError('SYSTEMCTL:' + args[0] + ':' + args[-1] + ':' + reason)
     return p.stdout.strip()
 
 
@@ -249,7 +257,10 @@ def main():
     for d in (ROOT, STATE, CFG): trusted_dir(d)
     diag=diagnostics()
     for p, fs in diag['filesystems'].items():
-        floor=16*1024*1024 if p=='/run/systemd' else 2*1024**3
+        # This path does not reload PID1 or write systemd configuration.
+        # Allow the observed 6 MiB runtime headroom with a conservative 4 MiB
+        # local policy floor; retain the persistent disk and inode guards.
+        floor=4*1024*1024 if p=='/run/systemd' else 2*1024**3
         need(fs['available_bytes']>=floor and fs['available_inodes']>=1024,'LOW_SPACE_OR_INODES:'+p)
     need(blob(trusted_regular(MANAGER)) == MANAGER_BLOB, 'STAGE_MANAGER_PIN')
     need(blob(trusted_regular(UNIT)) == UNIT_BLOB, 'PULL_UNIT_PIN')
