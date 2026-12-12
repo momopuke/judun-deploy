@@ -1,0 +1,73 @@
+# Copy unchanged into the existing transfer-only branch, not main/.github/workflows.
+name: Judun encrypted staging candidate assembly
+on:
+  push:
+    branches: ['stage/transfer-*']
+permissions:
+  contents: read
+jobs:
+  assemble-stage-only:
+    if: github.repository_id == '1404145305' && github.actor_id == '126347129' && github.triggering_actor == 'momopuke'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          path: transfer
+          persist-credentials: false
+      - name: Validate exact transfer request against protected main
+        id: request
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os, re, subprocess
+          from pathlib import Path
+          def need(ok, code):
+              if not ok:
+                  raise ValueError(code)
+          def unique(rows):
+              obj = dict(rows)
+              need(len(obj) == len(rows), 'TRANSFER_DUPLICATE_FIELDS')
+              return obj
+          root = Path('transfer/stage-transfer')
+          path = root/'request.json'
+          chunks = root/'chunks'
+          need(all(p.is_dir() and not p.is_symlink() for p in (root.parent, root, chunks))
+               and path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 2048,
+               'TRANSFER_REQUEST_PATH')
+          raw = path.read_bytes()
+          need(0 < len(raw) <= 2048, 'TRANSFER_REQUEST_SIZE')
+          obj = json.loads(raw, object_pairs_hook=unique)
+          need(type(obj) is dict and set(obj) == {'base','tree','manifest_sha'}
+               and all(type(v) is str and re.fullmatch('[a-f0-9]{40}' if k == 'base' else '[a-f0-9]{64}',v)
+                       for k,v in obj.items()), 'TRANSFER_REQUEST_FIELDS')
+          need(os.environ['GITHUB_REF'] == 'refs/heads/stage/transfer-'+obj['manifest_sha']
+               and subprocess.check_output(['git','-C','transfer','rev-parse','HEAD'],text=True,timeout=10).strip()
+                   == os.environ['GITHUB_SHA'], 'TRANSFER_EVENT_IDENTITY')
+          current = subprocess.check_output(['git','ls-remote','--refs',
+                       'https://github.com/momopuke/judun-deploy.git','refs/heads/main'],
+                       text=True,timeout=20).strip()
+          need(current == obj['base']+'\trefs/heads/main', 'TRANSFER_MAIN_CHANGED')
+          with open(os.environ['GITHUB_OUTPUT'],'a',encoding='utf-8') as f:
+              for key,value in obj.items():
+                  print(key+'='+value,file=f)
+          PY
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.request.outputs.base }}
+          path: trusted
+          persist-credentials: true
+      - name: Publish only the original verified immutable candidate
+        working-directory: trusted
+        env:
+          BASE: ${{ steps.request.outputs.base }}
+          TREE: ${{ steps.request.outputs.tree }}
+          MANIFEST_SHA: ${{ steps.request.outputs.manifest_sha }}
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git config --local user.name judun-stage-ci
+          git config --local user.email 41898282+github-actions[bot]@users.noreply.github.com
+          python3 p3/staging_candidate_push.py ../transfer/stage-transfer/chunks --chunks --expected-manifest-sha "$MANIFEST_SHA" --base "$BASE" --expected-tree "$TREE" --push
