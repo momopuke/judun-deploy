@@ -43,6 +43,16 @@ class StagingReadbackTest(unittest.TestCase):
                 raise
             return json.loads(path.read_text())
 
+    def test_preview_marker_requires_current_pointer(self):
+        with patch('builtins.print') as log:
+            self.observe([self.live, self.live])
+            entries = [c.args for c in log.call_args_list if c.args and c.args[0] == 'STAGE_PREVIEW_READY_NOT_RELEASE_APPROVAL']
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(json.loads(entries[0][1]), {'candidate_commit': self.commit, **self.live})
+        with patch('builtins.print') as log, self.assertRaisesRegex(ValueError, 'superseded'):
+            self.observe([self.live, self.live], latest='b' * 40)
+        self.assertFalse(any(c.args and c.args[0] == 'STAGE_PREVIEW_READY_NOT_RELEASE_APPROVAL' for c in log.call_args_list))
+
     def test_stable_two_pass_receipt(self):
         result = self.observe([self.live, self.live])
         self.assertEqual(result["candidate_commit"], self.commit)
