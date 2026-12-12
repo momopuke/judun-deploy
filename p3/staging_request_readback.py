@@ -130,6 +130,14 @@ def _attest_verified_target(commit, target):
                 raise RuntimeError("Staging did not reach the signed target before timeout") from error
             time.sleep(15)
 
+    # This first verified read is sufficient for owner testing, not release QA.
+    # Never announce a superseded pointer; failure here must not replay the observer.
+    if agent.request_commit(agent.fetch) != commit:
+        raise ValueError("The staging request was superseded")
+    preview = {"candidate_commit": commit, **{k: first[k] for k in
+        ("artifact_id", "build_instance_id", "source_tree_sha256", "version", "managed_files", "payment_mode")
+        if k in first}}
+    print("STAGE_PREVIEW_READY_NOT_RELEASE_APPROVAL", json.dumps(preview, sort_keys=True), flush=True)
     started = time.monotonic()
     first_at = time.time()
     time.sleep(65)

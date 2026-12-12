@@ -3,8 +3,8 @@ Description=Check for a requested Judun staging candidate
 
 [Timer]
 OnBootSec=2min
-OnUnitInactiveSec=3min
-AccuracySec=15s
+OnUnitInactiveSec=45s
+AccuracySec=5s
 
 [Install]
 WantedBy=timers.target

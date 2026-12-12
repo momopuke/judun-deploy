@@ -158,6 +158,73 @@ def normalize_verified_zip(package, target):
     return normalized
 
 
+def normalize_stage_payload(package, target, root, expected_current):
+    """Expand a signed/CMS-verified delta against the exact verified stage base.
+
+    The existing signed request pins both the ZIP SHA and base snapshot. A delta
+    is data only, never code executed by the updater. The original installer
+    prepares a complete immutable snapshot and rechecks all target bytes.
+    """
+    marker = "stage-delta.json"
+    manifest_name = "payload/" + MANIFEST
+    with ZipFile(package) as source:
+        names = {}
+        for info in source.infolist():
+            if info.filename in names:
+                raise ValueError("Duplicate ZIP entry")
+            names[info.filename] = info
+        if marker not in names:
+            return normalize_verified_zip(package, target)
+
+        def read_entry(name, maximum):
+            info = names.get(name)
+            if (info is None or info.is_dir() or info.file_size > maximum
+                    or stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG)):
+                raise ValueError("Invalid staging delta entry: " + name)
+            with source.open(info) as entry:
+                data = entry.read(maximum + 1)
+            if len(data) != info.file_size or len(data) > maximum:
+                raise ValueError("Invalid staging delta entry size: " + name)
+            return data
+
+        meta = strict_json(read_entry(marker, 4096))
+        if meta != {"schema": "judun.staging-delta.v1", "base_snapshot": expected_current}:
+            raise ValueError("Staging delta base binding mismatch")
+        raw = read_entry(manifest_name, MANIFEST_MAX)
+        # Reject duplicate JSON fields even though the original parser also
+        # checks the manifest's identity, paths, file hashes and tree digest.
+        strict_json(raw)
+        rows = load_manifest(raw, target)
+        normalized = package.with_name("canonical-delta-payload.zip")
+        with store_lock(root):
+            if os.path.lexists(root / ".switch-pending.json"):
+                raise ValueError("Staging delta blocked by pending recovery")
+            base_path = selection(root)
+            base = verify_snapshot(base_path)
+            if base.name != expected_current:
+                raise ValueError("Staging delta baseline changed")
+            base_rows = load_manifest(read_regular(base_path / MANIFEST, MANIFEST_MAX), base)
+            changed = {name for name, row in rows.items() if base_rows.get(name) != row}
+            expected_names = {marker, manifest_name} | {"payload/" + name for name in changed}
+            if set(names) != expected_names:
+                raise ValueError("Staging delta must contain exactly the changed target files")
+            # Never overlay the live directory. Unchanged bytes come only from
+            # the fully verified immutable stage base. Build a separate archive.
+            with ZipFile(normalized, "x") as destination:
+                destination.writestr(manifest_name, raw)
+                for name, (size, digest) in rows.items():
+                    if name in changed:
+                        data = read_entry("payload/" + name, size)
+                    else:
+                        file = base_path / name
+                        if file.resolve() != file:
+                            raise ValueError("Symlink in staging delta baseline")
+                        data = read_regular(file, size)
+                    verify_bytes(name, data, size, digest)
+                    destination.writestr("payload/" + name, data)
+        return normalized
+
+
 def record_attempt(state, commit, target):
     with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as file:
         temporary = Path(file.name)
@@ -216,7 +283,7 @@ def install_pending_request(root, state, config, get, restart, health):
                 "-recip", str(config / "recipient.pem"),
                 "-inkey", str(config / "recipient-key.pem"), "-out", str(package))
         verify_sha(package, data["zip_sha256"])
-        prepare(root, normalize_verified_zip(package, target), target)
+        prepare(root, normalize_stage_payload(package, target, root, expected_current), target)
         with store_lock(root):
             if verify_snapshot(selection(root)).name != expected_current:
                 raise ValueError("Staging baseline changed before switching")
